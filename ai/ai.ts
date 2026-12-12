@@ -1593,6 +1593,7 @@ class ConfigManager {
     if (before !== after) {
       this.db.data = { ...this.currentConfig };
       await this.db.write();
+      this.currentConfig = JSON.parse(JSON.stringify(this.db.data));
     }
   }
 
