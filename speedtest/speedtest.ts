@@ -1,4 +1,4 @@
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 /**
  * SpeedNext plugin for TeleBox - Network Speed Test
  * Converted from PagerMaid-Modify speednext.py
@@ -1543,11 +1543,11 @@ class SpeednextPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<SpeedtestConfig>(path.join(createDirectoryInAssets("speedtest"), "config.json"), {} as any);
+      const db = await openStore<SpeedtestConfig>(path.join(createDirectoryInAssets("speedtest"), "config.json"), {} as any);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<SpeedtestConfig>(path.join(createDirectoryInAssets("speedtest"), "config.json"), {} as any);
+      const db = await openStore<SpeedtestConfig>(path.join(createDirectoryInAssets("speedtest"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

@@ -13,7 +13,7 @@ import {
 } from "@utils/pathHelpers";
 import { cronManager } from "@utils/cronManager";
 import * as cron from "cron";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs";
 import { getGlobalClient } from "@utils/runtimeManager";

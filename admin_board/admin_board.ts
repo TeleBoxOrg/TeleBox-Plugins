@@ -2,7 +2,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { Plugin } from "@utils/pluginBase";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { Api } from "teleproto";
 import path from "path";
 import { safeGetMessages } from "@utils/safeGetMessages";
@@ -113,10 +113,10 @@ const helpText = `👮 <b>管理员席位管理</b>
 • 多个用户请用英文逗号或中文逗号分隔`;
 
 let dbPromise:
-  | Promise<Awaited<ReturnType<typeof JSONFilePreset<SeatLockDB>>>>
+  | Promise<Awaited<ReturnType<typeof openStore<SeatLockDB>>>>
   | undefined;
 let avgCacheDbPromise:
-  | Promise<Awaited<ReturnType<typeof JSONFilePreset<AvgCacheDB>>>>
+  | Promise<Awaited<ReturnType<typeof openStore<AvgCacheDB>>>>
   | undefined;
 
 function getTextAfterTokens(text: string, count: number): string {
@@ -404,14 +404,14 @@ async function getAdminCollection(
 
 async function getSeatLockDb() {
   if (!dbPromise) {
-    dbPromise = JSONFilePreset<SeatLockDB>(DB_PATH, { lockedSeats: {} });
+    dbPromise = openStore<SeatLockDB>(DB_PATH, { lockedSeats: {} });
   }
   return await dbPromise;
 }
 
 async function getAvgCacheDb() {
   if (!avgCacheDbPromise) {
-    avgCacheDbPromise = JSONFilePreset<AvgCacheDB>(AVG_CACHE_PATH, {
+    avgCacheDbPromise = openStore<AvgCacheDB>(AVG_CACHE_PATH, {
       values: {},
     });
   }

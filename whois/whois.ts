@@ -4,7 +4,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import path from "path";
 import dayjs from "dayjs";
 import relativeTime from "dayjs/plugin/relativeTime";
@@ -104,7 +104,7 @@ class WhoisPlugin extends Plugin {
   }
 
   description = help_text;
-  private db?: Awaited<ReturnType<typeof JSONFilePreset<WhoisDB>>>;
+  private db?: Awaited<ReturnType<typeof openStore<WhoisDB>>>;
   private pluginDir: string;
   
   cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
@@ -130,7 +130,7 @@ class WhoisPlugin extends Plugin {
     };
     
     try {
-      this.db = await JSONFilePreset<WhoisDB>(dbPath, defaultData);
+      this.db = await openStore<WhoisDB>(dbPath, defaultData);
     } catch (error) {
       console.error("[whois] 数据库初始化失败:", error);
     }
@@ -675,11 +675,11 @@ class WhoisPlugin extends Plugin {
       }
     ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("whois"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("whois"), "config.json"), {} as any);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("whois"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("whois"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

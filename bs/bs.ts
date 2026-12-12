@@ -2,8 +2,7 @@ import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import type { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { Api } from "teleproto";
 import { sleep } from "teleproto/Helpers";
@@ -48,11 +47,11 @@ type ForwardSuccess = {
 
 const filePath = path.join(createDirectoryInAssets(pluginName), "config.json");
 
-let dbPromise: Promise<Low<BsDB>> | null = null;
+let dbPromise: Promise<Store<BsDB>> | null = null;
 
 async function getDB() {
   if (!dbPromise) {
-    dbPromise = JSONFilePreset<BsDB>(filePath, {
+    dbPromise = openStore<BsDB>(filePath, {
       seq: String(defaultTargets.length),
       mode: MODE_SEQUENCE,
       targets: defaultTargets,
@@ -87,7 +86,7 @@ async function getDB() {
   return db;
 }
 
-function nextId(db: Low<BsDB>): string {
+function nextId(db: Store<BsDB>): string {
   const current = Number(db.data?.seq ?? "0");
   const next = Number.isFinite(current) ? current + 1 : 1;
   db.data!.seq = String(next);

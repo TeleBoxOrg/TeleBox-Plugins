@@ -19,7 +19,7 @@ import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import * as https from "https";
 import * as http from "http";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 
 import { htmlEscape } from "@utils/htmlEscape";
 
@@ -326,7 +326,7 @@ class ConfigManager {
       // 文件不存在时以扁平结构初始化
       const defaultData: Record<string, any> = { ...DEFAULT_CONFIG };
 
-      this.db = await JSONFilePreset<LegacyConfigData>(
+      this.db = await openStore<LegacyConfigData>(
         CONFIG.PATHS.CONFIG,
         defaultData
       );
@@ -2372,11 +2372,11 @@ ${apiKey ? "✅" : "⚪"} <b>AI搜索:</b> ${apiKey ? "已启用" : "未配置"}
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("music"), "config.json"), DEFAULT_CONFIG);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("music"), "config.json"), DEFAULT_CONFIG);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("music"), "config.json"), DEFAULT_CONFIG);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("music"), "config.json"), DEFAULT_CONFIG);
       Object.assign(db.data, patch);
       await db.write();
     },

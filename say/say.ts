@@ -7,7 +7,7 @@ import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@uti
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
@@ -979,7 +979,7 @@ class SayPlugin extends Plugin {
     }
 
     private async initDB() {
-        const raw = await JSONFilePreset(DB_PATH, DEFAULT_CONFIG);
+        const raw = await openStore(DB_PATH, DEFAULT_CONFIG);
         raw.data = normalizeConfig(raw.data);
         this.db = raw;
         return raw;
@@ -1499,11 +1499,11 @@ class SayPlugin extends Plugin {
         }
   ],
       getValues: async (): Promise<Record<string, unknown>> => {
-        const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("say"), "config.json"), DEFAULT_CONFIG);
+        const db = await openStore<any>(path.join(createDirectoryInAssets("say"), "config.json"), DEFAULT_CONFIG);
         return db.data as Record<string, unknown>;
       },
       setValues: async (patch: Record<string, unknown>): Promise<void> => {
-        const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("say"), "config.json"), DEFAULT_CONFIG);
+        const db = await openStore<any>(path.join(createDirectoryInAssets("say"), "config.json"), DEFAULT_CONFIG);
         Object.assign(db.data, patch);
         await db.write();
       },

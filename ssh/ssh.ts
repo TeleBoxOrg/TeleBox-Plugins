@@ -4,7 +4,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInTemp, resolvePluginAssetFile } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads.js";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -194,7 +194,7 @@ class ConfigManager {
         legacyDirs: ["sshkey"],
         legacyFiles: [{ dir: "sshkey", fileName: "sshkey_config.json" }],
       });
-      this.db = await JSONFilePreset<Record<string, any>>(
+      this.db = await openStore<Record<string, any>>(
         this.configPath,
         { ...DEFAULT_CONFIG }
       );
@@ -1616,11 +1616,11 @@ ${keysContent}`;
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(resolvePluginAssetFile({plugin:"ssh",fileName:"ssh_config.json",legacyDirs:["sshkey"],legacyFiles:[{dir:"sshkey",fileName:"sshkey_config.json"}]}), { ...DEFAULT_CONFIG });
+      const db = await openStore<any>(resolvePluginAssetFile({plugin:"ssh",fileName:"ssh_config.json",legacyDirs:["sshkey"],legacyFiles:[{dir:"sshkey",fileName:"sshkey_config.json"}]}), { ...DEFAULT_CONFIG });
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(resolvePluginAssetFile({plugin:"ssh",fileName:"ssh_config.json",legacyDirs:["sshkey"],legacyFiles:[{dir:"sshkey",fileName:"sshkey_config.json"}]}), { ...DEFAULT_CONFIG });
+      const db = await openStore<any>(resolvePluginAssetFile({plugin:"ssh",fileName:"ssh_config.json",legacyDirs:["sshkey"],legacyFiles:[{dir:"sshkey",fileName:"sshkey_config.json"}]}), { ...DEFAULT_CONFIG });
       Object.assign(db.data, patch);
       await db.write();
     },

@@ -5,7 +5,7 @@ import axios from 'axios';
 import { createDirectoryInAssets, createDirectoryInTemp } from '@utils/pathHelpers';
 import * as path from 'path';
 import * as fs from 'fs';
-import { JSONFilePreset } from 'lowdb/node';
+import { openStore, type Store } from "@utils/lowdbStore";
 import { getGlobalClient } from '@utils/runtimeManager';
 import { execFile } from 'child_process';
 import { safeGetReplyMessage } from '@utils/safeGetMessages';
@@ -235,7 +235,7 @@ class XMSLPlugin extends Plugin {
 	private async init() {
 		this.baseDir = createDirectoryInAssets('xmsl');
 		const configPath = path.join(this.baseDir, 'config.json');
-		this.db = await JSONFilePreset<XMSLConfig>(configPath, this.config);
+		this.db = await openStore<XMSLConfig>(configPath, this.config);
 		this.config = this.db.data;
 
 		// 从环境变量加载配置

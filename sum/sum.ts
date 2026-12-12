@@ -4,7 +4,7 @@ import { Api } from "teleproto";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { cronManager } from "@utils/cronManager";
 import * as cron from "cron";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { getGlobalClient } from "@utils/runtimeManager";
 import axios from "axios";
@@ -119,7 +119,7 @@ type SummaryDB = {
 };
 
 async function getDB() {
-  const db = await JSONFilePreset<SummaryDB>(filePath, {
+  const db = await openStore<SummaryDB>(filePath, {
     seq: "0",
     tasks: [],
     aiConfig: {
@@ -163,7 +163,7 @@ async function getDB() {
   if (db.data.aiConfig.link_preview === undefined) {
     db.data.aiConfig.link_preview = false;
   }
-  for (const provider of Object.values(db.data.aiConfig.providers)) {
+  for (const provider of Object.values(db.data.aiConfig.providers || {})) {
     if (!provider.type || provider.type === "openai") provider.type = "auto";
   }
 

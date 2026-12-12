@@ -1,7 +1,7 @@
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { resolvePluginAssetFile, createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 import dayjs from "dayjs";
@@ -66,7 +66,7 @@ class GreetingPlugin extends Plugin {
         });
         
         // 设置默认值
-        this.db = await JSONFilePreset<DBData>(dbPath, { groups: {} });
+        this.db = await openStore<DBData>(dbPath, { groups: {} });
     }
 
     // 指令处理器
@@ -318,11 +318,11 @@ class GreetingPlugin extends Plugin {
         }
   ],
       getValues: async (): Promise<Record<string, unknown>> => {
-        const db = await JSONFilePreset<GroupData>(path.join(createDirectoryInAssets("goodnight"), "config.json"), {} as any);
+        const db = await openStore<GroupData>(path.join(createDirectoryInAssets("goodnight"), "config.json"), {} as any);
         return db.data as unknown as Record<string, unknown>;
       },
       setValues: async (patch: Record<string, unknown>): Promise<void> => {
-        const db = await JSONFilePreset<GroupData>(path.join(createDirectoryInAssets("goodnight"), "config.json"), {} as any);
+        const db = await openStore<GroupData>(path.join(createDirectoryInAssets("goodnight"), "config.json"), {} as any);
         Object.assign(db.data, patch);
         await db.write();
       },

@@ -5,7 +5,7 @@ import { getGlobalClient } from "@utils/runtimeManager";
 import * as fs from "fs/promises";
 import * as path from "path";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 
 import { exec, execFile } from "child_process";
@@ -534,7 +534,7 @@ class OpenListPlugin extends Plugin {
 
   private async getDb() {
     const dbPath = path.join(createDirectoryInAssets("openlist"), "credentials.json");
-    return await JSONFilePreset(dbPath, { username: "", password: "", defaultPath: "" });
+    return await openStore(dbPath, { username: "", password: "", defaultPath: "" });
   }
 
   private async handleSetPort(msg: Api.Message, port?: string) {

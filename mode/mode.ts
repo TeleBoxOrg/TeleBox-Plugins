@@ -12,7 +12,7 @@ import { Api } from "teleproto";
 import {
   resolvePluginAssetFile,
 } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 
 import { htmlEscape } from "@utils/htmlEscape";
@@ -132,7 +132,7 @@ class MessageModePlugin extends Plugin {
       legacyFiles: [{ dir: "messageMode", fileName: "config.json" }],
     });
 
-    this.db = await JSONFilePreset(dbPath, {
+    this.db = await openStore(dbPath, {
       chats: {},        // per-chat 模式
       whitelist: [],    // 白名单 chat_id[]
       blacklist: [],    // 黑名单 chat_id[]

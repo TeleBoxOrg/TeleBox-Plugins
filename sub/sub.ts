@@ -1,4 +1,4 @@
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
@@ -577,11 +577,11 @@ echo "后端: http://\$IP:3001/\$SECRET"`;
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("sub"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("sub"), "config.json"), {} as any);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("sub"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("sub"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

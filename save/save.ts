@@ -3,7 +3,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets, createDirectoryInTemp } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs/promises";
 import { statSync, existsSync } from "fs";
@@ -420,7 +420,7 @@ class PrometheusPlugin extends Plugin {
   private async initDB(): Promise<void> {
     try {
       const dbPath = path.join(createDirectoryInAssets("prometheus"), "config.json");
-      this.db = await JSONFilePreset<PrometheusDB>(dbPath, { users: {} });
+      this.db = await openStore<PrometheusDB>(dbPath, { users: {} });
     } catch (error) {
       console.error(`初始化数据库失败:`, error);
     }

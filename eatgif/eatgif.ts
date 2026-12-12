@@ -17,7 +17,7 @@ import { promisify } from "util";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
 import { htmlEscape } from "@utils/htmlEscape";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 
 const execFileAsync = promisify(execFile);
 
@@ -483,11 +483,11 @@ class EatGifPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<RoleConfig>(path.join(createDirectoryInAssets("eatgif"), "config.json"), {} as any);
+      const db = await openStore<RoleConfig>(path.join(createDirectoryInAssets("eatgif"), "config.json"), {} as any);
       return db.data as unknown as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<RoleConfig>(path.join(createDirectoryInAssets("eatgif"), "config.json"), {} as any);
+      const db = await openStore<RoleConfig>(path.join(createDirectoryInAssets("eatgif"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

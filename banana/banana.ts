@@ -1,7 +1,6 @@
 import axios from "axios";
 import path from "path";
-import type { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
@@ -38,7 +37,7 @@ const help_text =
 
 const dataDir = createDirectoryInAssets("banana");
 const configPath = path.join(dataDir, "config.json");
-let dbPromise: Promise<Low<BananaConfig>> | null = null;
+let dbPromise: Promise<Store<BananaConfig>> | null = null;
 
 const formatBytes = (bytes: number): string => {
   if (bytes >= 1024 * 1024) {
@@ -88,9 +87,9 @@ function estimateMediaSizeBytes(message: Api.Message): number {
   return 0;
 }
 
-async function getDb(): Promise<Low<BananaConfig>> {
+async function getDb(): Promise<Store<BananaConfig>> {
   if (!dbPromise) {
-    dbPromise = JSONFilePreset<BananaConfig>(configPath, {
+    dbPromise = openStore<BananaConfig>(configPath, {
       ...CONFIG_DEFAULTS,
     });
   }
@@ -531,11 +530,11 @@ class BananaPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<BananaConfig>(path.join(createDirectoryInAssets("banana"), "config.json"), {} as any);
+      const db = await openStore<BananaConfig>(path.join(createDirectoryInAssets("banana"), "config.json"), {} as any);
       return db.data as unknown as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<BananaConfig>(path.join(createDirectoryInAssets("banana"), "config.json"), {} as any);
+      const db = await openStore<BananaConfig>(path.join(createDirectoryInAssets("banana"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

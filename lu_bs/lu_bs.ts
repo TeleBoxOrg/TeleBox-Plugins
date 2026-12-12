@@ -3,7 +3,7 @@ import { Plugin } from "@utils/pluginBase";
 import { Api } from "teleproto";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 
@@ -66,7 +66,7 @@ class LuBsPlugin extends Plugin {
   // 初始化数据库
   private async initDB() {
     const dbPath = path.join(createDirectoryInAssets(this.PLUGIN_NAME), "subscriptions.json");
-    this.db = await JSONFilePreset(dbPath, { 
+    this.db = await openStore(dbPath, { 
       subscriptions: [],
       lastMessages: {} // 存储最后发送的消息ID，用于删除
     });

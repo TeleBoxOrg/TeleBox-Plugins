@@ -2,7 +2,7 @@ import { Api } from "teleproto";
 import { Plugin } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { resolvePluginAssetFile } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import path from "path";
 import { safeGetMessages } from "@utils/safeGetMessages";
 
@@ -26,7 +26,7 @@ interface BdDB {
 
 // 获取数据库实例
 async function getDB() {
-  const db = await JSONFilePreset<BdDB>(filePath, { userDeleteMode: {} });
+  const db = await openStore<BdDB>(filePath, { userDeleteMode: {} });
   return db;
 }
 

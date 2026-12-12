@@ -3,7 +3,7 @@ import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import bigInt, { BigInteger } from "big-integer";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
@@ -154,11 +154,11 @@ class TracePlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("trace"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("trace"), "config.json"), {} as any);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("trace"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("trace"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },
@@ -168,7 +168,7 @@ class TracePlugin extends Plugin {
 
   private async initializeDB() {
     const dbPath = path.join(createDirectoryInAssets("trace"), "db.json");
-    this.db = await JSONFilePreset<TraceDB>(dbPath, defaultState);
+    this.db = await openStore<TraceDB>(dbPath, defaultState);
   }
 
   private scheduleDelete(msg: Api.Message, seconds: number): void {

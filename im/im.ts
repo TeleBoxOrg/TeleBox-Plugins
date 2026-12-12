@@ -12,7 +12,7 @@ interface NewMessageEvent {
 interface EditedMessageEvent {
   message: Api.Message;
 }
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as crypto from "crypto";
 
@@ -138,7 +138,7 @@ class ConfigManager {
   static async init() {
     if (this.db) return;
     const dbPath = path.join(createDirectoryInAssets(PLUGIN_NAME), CONFIG_FILE);
-    this.db = await JSONFilePreset<Config>(dbPath, DEFAULT_CONFIG);
+    this.db = await openStore<Config>(dbPath, DEFAULT_CONFIG);
     // 迁移与标准化
     this.normalize();
   }
@@ -620,11 +620,11 @@ class ImageMonitorPlugin extends Plugin {
         }
   ],
       getValues: async (): Promise<Record<string, unknown>> => {
-        const db = await JSONFilePreset<Config>(path.join(createDirectoryInAssets("image_monitor"), "config.json"), DEFAULT_CONFIG);
+        const db = await openStore<Config>(path.join(createDirectoryInAssets("image_monitor"), "config.json"), DEFAULT_CONFIG);
         return db.data as unknown as Record<string, unknown>;
       },
       setValues: async (patch: Record<string, unknown>): Promise<void> => {
-        const db = await JSONFilePreset<Config>(path.join(createDirectoryInAssets("image_monitor"), "config.json"), DEFAULT_CONFIG);
+        const db = await openStore<Config>(path.join(createDirectoryInAssets("image_monitor"), "config.json"), DEFAULT_CONFIG);
         Object.assign(db.data, patch);
         await db.write();
       },

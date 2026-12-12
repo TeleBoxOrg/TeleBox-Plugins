@@ -23,8 +23,7 @@ import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@uti
 import { Api } from "teleproto";
 import { TelegramClient } from "teleproto";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import axios from "axios";
 import * as path from "path";
 
@@ -42,12 +41,12 @@ const DEFAULT_DATA: NodeSeekData = {
   lastResult: "",
 };
 
-let dbInstance: Low<NodeSeekData> | null = null;
+let dbInstance: Store<NodeSeekData> | null = null;
 
-async function getDB(): Promise<Low<NodeSeekData>> {
+async function getDB(): Promise<Store<NodeSeekData>> {
   if (!dbInstance) {
     const dbPath = path.join(createDirectoryInAssets("nodeseek"), "data.json");
-    dbInstance = await JSONFilePreset<NodeSeekData>(dbPath, DEFAULT_DATA);
+    dbInstance = await openStore<NodeSeekData>(dbPath, DEFAULT_DATA);
   }
   return dbInstance;
 }
@@ -383,11 +382,11 @@ class NodeSeekPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("nodeseek"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("nodeseek"), "config.json"), {} as any);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("nodeseek"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("nodeseek"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

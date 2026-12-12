@@ -4,7 +4,7 @@ import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@uti
 import { Api } from "teleproto";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import _ from "lodash";
 
@@ -216,7 +216,7 @@ class PanguPlugin extends Plugin {
       }
     };
 
-    this.db = await JSONFilePreset<PanguConfig>(dbPath, defaultConfig);
+    this.db = await openStore<PanguConfig>(dbPath, defaultConfig);
     this.updateStats();
   }
 
@@ -699,11 +699,11 @@ class PanguPlugin extends Plugin {
         }
   ],
       getValues: async (): Promise<Record<string, unknown>> => {
-        const db = await JSONFilePreset<PanguConfig>(path.join(createDirectoryInAssets("pangu"), "config.json"), { version: "1.0.0", chats: {}, whitelist: [], blacklist: [], globalMode: false } as any);
+        const db = await openStore<PanguConfig>(path.join(createDirectoryInAssets("pangu"), "config.json"), { version: "1.0.0", chats: {}, whitelist: [], blacklist: [], globalMode: false } as any);
         return db.data as unknown as Record<string, unknown>;
       },
       setValues: async (patch: Record<string, unknown>): Promise<void> => {
-        const db = await JSONFilePreset<PanguConfig>(path.join(createDirectoryInAssets("pangu"), "config.json"), { version: "1.0.0", chats: {}, whitelist: [], blacklist: [], globalMode: false } as any);
+        const db = await openStore<PanguConfig>(path.join(createDirectoryInAssets("pangu"), "config.json"), { version: "1.0.0", chats: {}, whitelist: [], blacklist: [], globalMode: false } as any);
         Object.assign(db.data, patch);
         await db.write();
       },

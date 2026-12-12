@@ -3,7 +3,7 @@ import { Api } from "teleproto";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs";
 import axios from "axios";
@@ -53,7 +53,7 @@ class AnnualReportPlugin extends Plugin {
   }
 
   private async initDB() {
-    this.db = await JSONFilePreset(this.configPath, {
+    this.db = await openStore(this.configPath, {
       startTime: Date.now(), // 记录插件首次运行时间
       reportCount: 0
     });

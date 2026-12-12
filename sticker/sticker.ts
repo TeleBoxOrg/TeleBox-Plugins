@@ -4,7 +4,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { resolvePluginAssetFile } from "@utils/pathHelpers";
 import { Api, TelegramClient } from "teleproto";
 import { sleep } from "teleproto/Helpers";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { safeGetMessages, safeGetReplyMessage } from "@utils/safeGetMessages";
 
@@ -40,7 +40,7 @@ class ConfigManager {
       });
 
       // 以扁平结构初始化
-      this.db = await JSONFilePreset<Record<string, any>>(
+      this.db = await openStore<Record<string, any>>(
         this.configPath,
         { ...DEFAULT_CONFIG }
       );

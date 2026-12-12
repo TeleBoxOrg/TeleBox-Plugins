@@ -3,8 +3,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { createDirectoryInAssets, resolvePluginAssetFile } from "@utils/pathHelpers";
 import { Api, TelegramClient, utils } from "teleproto";
-import { Low } from "lowdb";
-import { JSONFile } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import path from "path";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
@@ -67,7 +66,7 @@ type CacheData = {
 };
 
 class CacheManager {
-  private db: Low<CacheData> | null = null;
+  private db: Store<CacheData> | null = null;
   private static instance: CacheManager;
   private initPromise: Promise<void>;
 
@@ -88,8 +87,7 @@ class CacheManager {
       plugin: "autorepeat",
       fileName: CONFIG.CACHE_DB_NAME,
     });
-    const adapter = new JSONFile<CacheData>(dbPath);
-    this.db = new Low(adapter, { cache: {} });
+    this.db = await openStore<CacheData>(dbPath, { cache: {} });
     await this.db.read();
     if (!this.db.data) {
       this.db.data = { cache: {} };

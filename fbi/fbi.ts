@@ -4,7 +4,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import * as fs from "fs";
 
@@ -130,7 +130,7 @@ class FbiPlugin extends Plugin {
 
   private async initDB() {
     const p = path.join(createDirectoryInAssets("fbi"), "db.json");
-    this.configDb = await JSONFilePreset<FbiConfig>(p, CONFIG_DEF);
+    this.configDb = await openStore<FbiConfig>(p, CONFIG_DEF);
     // ensure cacheLimit has a default
     if (typeof this.configDb.data.cacheLimit !== "number") {
       this.configDb.data.cacheLimit = CACHE_LIMIT_DEF;
@@ -141,7 +141,7 @@ class FbiPlugin extends Plugin {
     const cp = path.join(createDirectoryInAssets("fbi"), "cache.json");
     this.cachePath = cp;
     try {
-      this.cacheDb = await JSONFilePreset<FbiCache>(cp, { cache: {} });
+      this.cacheDb = await openStore<FbiCache>(cp, { cache: {} });
       if (this.cacheDb.data.cache) {
         for (const [k, v] of Object.entries(this.cacheDb.data.cache))
           this.chatCache.set(k, v as CachedChat);
@@ -158,7 +158,7 @@ class FbiPlugin extends Plugin {
         /* ignore rename failure; overwrite below */
       }
       this.chatCache.clear();
-      this.cacheDb = await JSONFilePreset<FbiCache>(cp, { cache: {} });
+      this.cacheDb = await openStore<FbiCache>(cp, { cache: {} });
       await this.cacheDb.write();
       console.warn("[fbi] cache reset to empty after corruption recovery");
     }
@@ -187,7 +187,7 @@ class FbiPlugin extends Plugin {
     if (this.cacheDirty && this.cachePath) {
       try {
         this.cacheDb.data.cache = Object.fromEntries(this.chatCache);
-        fs.writeFileSync(this.cachePath, JSON.stringify(this.cacheDb.data));
+        void this.cacheDb.write().catch((e: unknown) => console.error("[fbi] cleanup flush failed", e));
       } catch (e) {
         console.error("[fbi] cleanup sync flush failed", e);
       }
@@ -682,11 +682,11 @@ class FbiPlugin extends Plugin {
         }
   ],
       getValues: async (): Promise<Record<string, unknown>> => {
-        const db = await JSONFilePreset<FbiConfig>(path.join(createDirectoryInAssets("fbi"), "config.json"), CONFIG_DEF);
+        const db = await openStore<FbiConfig>(path.join(createDirectoryInAssets("fbi"), "config.json"), CONFIG_DEF);
         return db.data as unknown as Record<string, unknown>;
       },
       setValues: async (patch: Record<string, unknown>): Promise<void> => {
-        const db = await JSONFilePreset<FbiConfig>(path.join(createDirectoryInAssets("fbi"), "config.json"), CONFIG_DEF);
+        const db = await openStore<FbiConfig>(path.join(createDirectoryInAssets("fbi"), "config.json"), CONFIG_DEF);
         Object.assign(db.data, patch);
         await db.write();
       },

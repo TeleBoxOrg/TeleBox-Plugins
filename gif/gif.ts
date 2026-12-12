@@ -1,4 +1,4 @@
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 // 文件名: plugins/gif.ts
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getGlobalClient, getCurrentGeneration } from "@utils/runtimeManager";
@@ -597,11 +597,11 @@ class GifStickerPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<GifConverterConfig>(path.join(createDirectoryInAssets("gif"), "config.json"), {} as any);
+      const db = await openStore<GifConverterConfig>(path.join(createDirectoryInAssets("gif"), "config.json"), {} as any);
       return db.data as unknown as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<GifConverterConfig>(path.join(createDirectoryInAssets("gif"), "config.json"), {} as any);
+      const db = await openStore<GifConverterConfig>(path.join(createDirectoryInAssets("gif"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

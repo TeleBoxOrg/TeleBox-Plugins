@@ -8,7 +8,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import path from "path";
 import { promises as fs } from "fs";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import axios from "axios";
 
 import { htmlEscape } from "@utils/htmlEscape";
@@ -91,7 +91,7 @@ class ZprConfigManager {
             // 尝试从备份恢复损坏的配置
             await this.validateAndRestore();
             
-            this.db = await JSONFilePreset<Record<string, any>>(
+            this.db = await openStore<Record<string, any>>(
                 this.configPath,
                 { ...DEFAULT_CONFIG }
             );

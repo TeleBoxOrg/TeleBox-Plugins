@@ -4,8 +4,7 @@ import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@uti
 import { getPrefixes } from "@utils/pluginManager";
 import { tryGetCurrentRuntime } from "@utils/runtimeManager";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
-import type { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import bigInt from "big-integer";
 import path from "path";
 import { Api } from "teleproto";
@@ -342,7 +341,7 @@ async function formatEntity(target: any, mention?: boolean, throwErrorIfFailed?:
 
 class TmpAdminPlugin extends Plugin {
   private jobs = new Map<string, TempAdminJob>();
-  private dbPromise?: Promise<Low<TmpAdminDB>>;
+  private dbPromise?: Promise<Store<TmpAdminDB>>;
   private dbQueue: Promise<void> = Promise.resolve();
   private restorePromise: Promise<void>;
 
@@ -735,10 +734,10 @@ class TmpAdminPlugin extends Plugin {
     this.jobs.delete(key);
   }
 
-  private getDb(): Promise<Low<TmpAdminDB>> {
+  private getDb(): Promise<Store<TmpAdminDB>> {
     if (!this.dbPromise) {
       const filePath = path.join(createDirectoryInAssets(pluginName), "jobs.json");
-      this.dbPromise = JSONFilePreset<TmpAdminDB>(filePath, { jobs: {} });
+      this.dbPromise = openStore<TmpAdminDB>(filePath, { jobs: {} });
     }
     return this.dbPromise;
   }
@@ -1008,11 +1007,11 @@ class TmpAdminPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("tmp_admin"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("tmp_admin"), "config.json"), {} as any);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("tmp_admin"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("tmp_admin"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },

@@ -17,7 +17,7 @@ import {
   getEntityWithHash,
 } from "@utils/entityHelpers";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as fs from "fs";
 
 import { htmlEscape } from "@utils/htmlEscape";
@@ -128,10 +128,11 @@ let useLowdb = false;
 // 尝试初始化数据库
 const dbPath = createDirectoryInAssets("shift");
 const sqlitePath = path.join(dbPath, "shift.db");
-const lowdbPath = path.join(dbPath, "shift_v2.json");
+const lowdbPath = path.join(dbPath, "shift_v2.jsonl");
+const lowdbLegacyPath = path.join(dbPath, "shift_v2.json");
 
 // 检查是否已有 lowdb 或需要迁移
-if (fs.existsSync(lowdbPath)) {
+if (fs.existsSync(lowdbPath) || fs.existsSync(lowdbLegacyPath)) {
   useLowdb = true;
 } else if (fs.existsSync(sqlitePath)) {
   // SQLite 存在，准备迁移
@@ -157,7 +158,7 @@ async function initDatabase() {
         useLowdb: true,
       },
     };
-    lowdb = await JSONFilePreset<ShiftDatabaseV2>(lowdbPath, defaultData);
+    lowdb = await openStore<ShiftDatabaseV2>(lowdbPath, defaultData);
     console.log("[SHIFT] 使用 lowdb 数据库");
   } else if (sqliteDb) {
     // 初始化 SQLite 表
@@ -238,7 +239,7 @@ async function migrateToLowdb(): Promise<boolean> {
       },
     };
 
-    lowdb = await JSONFilePreset<ShiftDatabaseV2>(lowdbPath, migratedData);
+    lowdb = await openStore<ShiftDatabaseV2>(lowdbPath, migratedData);
     await lowdb.write();
 
     // 备份旧数据库
@@ -2117,11 +2118,11 @@ class ShiftPlugin extends Plugin {
         }
   ],
       getValues: async (): Promise<Record<string, unknown>> => {
-        const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("shift"), "config.json"), {} as any);
+        const db = await openStore<any>(path.join(createDirectoryInAssets("shift"), "config.json"), {} as any);
         return db.data as Record<string, unknown>;
       },
       setValues: async (patch: Record<string, unknown>): Promise<void> => {
-        const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("shift"), "config.json"), {} as any);
+        const db = await openStore<any>(path.join(createDirectoryInAssets("shift"), "config.json"), {} as any);
         Object.assign(db.data, patch);
         await db.write();
       },

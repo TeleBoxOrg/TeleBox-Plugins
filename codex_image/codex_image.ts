@@ -1,7 +1,6 @@
 import axios from "axios";
 import path from "path";
-import type { Low } from "lowdb";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
@@ -19,7 +18,7 @@ const CODEX_MAX_WAIT_MS = 10 * 60 * 1000;
 const pluginName = "codex_image";
 const dataDir = createDirectoryInAssets(pluginName);
 const configPath = path.join(dataDir, "config.json");
-let dbPromise: Promise<Low<CodexImageConfig>> | null = null;
+let dbPromise: Promise<Store<CodexImageConfig>> | null = null;
 
 interface CodexImageConfig {
   accessToken: string;
@@ -40,9 +39,9 @@ const sleep = (ms: number): Promise<void> =>
 const expandableBlock = (input: string): string =>
   `<blockquote expandable>${htmlEscape(input)}</blockquote>`;
 
-async function getDb(): Promise<Low<CodexImageConfig>> {
+async function getDb(): Promise<Store<CodexImageConfig>> {
   if (!dbPromise) {
-    dbPromise = JSONFilePreset<CodexImageConfig>(configPath, {
+    dbPromise = openStore<CodexImageConfig>(configPath, {
       accessToken: "",
     });
   }

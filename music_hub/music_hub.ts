@@ -5,7 +5,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets, createDirectoryInTemp } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads.js";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -415,7 +415,7 @@ ${codeTag(`${commandName} check`)} - 一键测活所有音乐源`;
 
 class MusicHubPlugin extends Plugin {
   description: string = `Music Hub 多音源音乐搜索和下载\n\n${helpText}`;
-  private db?: Awaited<ReturnType<typeof JSONFilePreset<MusicHubConfig>>>;
+  private db?: Awaited<ReturnType<typeof openStore<MusicHubConfig>>>;
   private sessions = new Map<string, SearchSession>();
 
   cmdHandlers = {
@@ -430,7 +430,7 @@ class MusicHubPlugin extends Plugin {
 
   private async getConfig(): Promise<MusicHubConfig> {
     if (!this.db) {
-      this.db = await JSONFilePreset<MusicHubConfig>(CONFIG_PATH, {
+      this.db = await openStore<MusicHubConfig>(CONFIG_PATH, {
         ...DEFAULT_CONFIG,
       });
       await this.normalizeConfig();
@@ -1439,7 +1439,7 @@ class MusicHubPlugin extends Plugin {
       },
     ],
     getValues: async () => {
-      const db = await JSONFilePreset<MusicHubConfig>(CONFIG_PATH, DEFAULT_CONFIG);
+      const db = await openStore<MusicHubConfig>(CONFIG_PATH, DEFAULT_CONFIG);
       return {
         defaultSource: db.data.defaultSource || "auto",
         br: db.data.br || "999",
@@ -1448,7 +1448,7 @@ class MusicHubPlugin extends Plugin {
       };
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("music_hub"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("music_hub"), "config.json"), {} as any);
       Object.assign(db.data as unknown as Record<string, unknown>, patch);
       await db.write();
     },

@@ -2,7 +2,7 @@
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { Api } from "teleproto";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { resolvePluginAssetFile, createDirectoryInAssets } from "@utils/pathHelpers";
 import axios from "axios";
@@ -86,7 +86,7 @@ class ConfigManager {
           { dir: "git", fileName: "config.json" },
         ],
       });
-      this.db = await JSONFilePreset<Record<string, any>>(
+      this.db = await openStore<Record<string, any>>(
         configPath,
         { ...DEFAULT_CONFIG }
       );
@@ -404,11 +404,11 @@ class GitManagerPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("git_PR"), "config.json"), DEFAULT_CONFIG);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("git_PR"), "config.json"), DEFAULT_CONFIG);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("git_PR"), "config.json"), DEFAULT_CONFIG);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("git_PR"), "config.json"), DEFAULT_CONFIG);
       Object.assign(db.data, patch);
       await db.write();
     },

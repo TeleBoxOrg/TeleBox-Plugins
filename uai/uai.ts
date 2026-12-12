@@ -7,7 +7,7 @@ import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@uti
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { getGlobalClient } from "@utils/runtimeManager";
@@ -99,7 +99,7 @@ function parseTimeLimit(s: string): number | null {
 
 // ========== 数据库 ==========
 async function getDB() {
-    const db = await JSONFilePreset<UAIConfig>(DB_PATH, DEFAULT_CONFIG);
+    const db = await openStore<UAIConfig>(DB_PATH, DEFAULT_CONFIG);
     // 确保所有字段都存在
     if (!db.data.providers) db.data.providers = {};
     if (!db.data.prompts) db.data.prompts = {};
@@ -678,11 +678,11 @@ class UAIPlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<UAIConfig>(path.join(createDirectoryInAssets("uai"), "config.json"), DEFAULT_CONFIG);
+      const db = await openStore<UAIConfig>(path.join(createDirectoryInAssets("uai"), "config.json"), DEFAULT_CONFIG);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<UAIConfig>(path.join(createDirectoryInAssets("uai"), "config.json"), DEFAULT_CONFIG);
+      const db = await openStore<UAIConfig>(path.join(createDirectoryInAssets("uai"), "config.json"), DEFAULT_CONFIG);
       Object.assign(db.data, patch);
       await db.write();
     },

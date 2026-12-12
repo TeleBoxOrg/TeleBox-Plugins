@@ -6,7 +6,7 @@ import { Plugin, type PanelSettingsAdapter, type PanelSettingField } from "@util
 import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import axios from "axios";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { createDirectoryInAssets, createDirectoryInTemp } from "@utils/pathHelpers";
 import { getGlobalClient } from "@utils/runtimeManager";
@@ -102,7 +102,7 @@ const DB_PATH = path.join(createDirectoryInAssets("tts"), "config.json");
 
 // ========== 数据库 ==========
 async function getDB() {
-    return await JSONFilePreset<TTSConfig>(DB_PATH, DEFAULT_CONFIG);
+    return await openStore<TTSConfig>(DB_PATH, DEFAULT_CONFIG);
 }
 
 // ========== 帮助文本 ==========

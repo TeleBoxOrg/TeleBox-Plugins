@@ -2,7 +2,7 @@ import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@uti
 import { Api } from "teleproto";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import * as path from "path";
 
@@ -46,7 +46,7 @@ class TeletypePlugin extends Plugin {
   private async initDatabase(): Promise<void> {
     try {
       const dbPath = path.join(createDirectoryInAssets(this.PLUGIN_NAME), "config.json");
-      this.db = await JSONFilePreset(dbPath, {
+      this.db = await openStore(dbPath, {
         autoMode: false,
         enabledUsers: [] as string[]
       });
@@ -305,11 +305,11 @@ class TeletypePlugin extends Plugin {
       }
 ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("teletype"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("teletype"), "config.json"), {} as any);
       return db.data as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await JSONFilePreset<any>(path.join(createDirectoryInAssets("teletype"), "config.json"), {} as any);
+      const db = await openStore<any>(path.join(createDirectoryInAssets("teletype"), "config.json"), {} as any);
       Object.assign(db.data, patch);
       await db.write();
     },
