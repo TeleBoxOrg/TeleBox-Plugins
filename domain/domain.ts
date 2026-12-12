@@ -4,7 +4,7 @@ import { Api } from "teleproto";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { cronManager } from "@utils/cronManager";
 import * as cron from "cron";
-import { JSONFilePreset } from "lowdb/node";
+import { openStore, type Store } from "@utils/lowdbStore";
 import * as path from "path";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
@@ -46,7 +46,7 @@ type DomainDB = {
 };
 
 async function getDB() {
-  const db = await JSONFilePreset<DomainDB>(filePath, {
+  const db = await openStore<DomainDB>(filePath, {
     domains: [],
   });
   return db;
