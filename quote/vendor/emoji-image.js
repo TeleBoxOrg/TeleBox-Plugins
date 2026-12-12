@@ -4,6 +4,16 @@ const emojiDb = require('./emoji-db')
 
 const emojiJFilesDir = '../assets/emoji/'
 
+// TeleBox downloads the brand JSONs to process.cwd()/assets/quote/emoji
+// (quote.ts QUOTE_ASSETS_DIR), not next to vendor/. Prefer that location,
+// fall back to the upstream layout. Without this the brand map is empty and
+// every emoji (incl. the emoji-status placeholder) renders as a text glyph.
+function brandFilePath (jsonFile) {
+  const teleboxPath = path.resolve(process.cwd(), 'assets', 'quote', 'emoji', jsonFile)
+  if (fs.existsSync(teleboxPath)) return teleboxPath
+  return path.resolve(__dirname, emojiJFilesDir + jsonFile)
+}
+
 const emojiJsonByBrand = {
   apple: 'emoji-apple-image.json',
   google: 'emoji-google-image.json',
@@ -21,7 +31,7 @@ function loadBrand (brand) {
   const jsonFile = emojiJsonByBrand[brand]
   if (!jsonFile) return {}
 
-  const filePath = path.resolve(__dirname, emojiJFilesDir + jsonFile)
+  const filePath = brandFilePath(jsonFile)
 
   try {
     if (fs.existsSync(filePath)) {
