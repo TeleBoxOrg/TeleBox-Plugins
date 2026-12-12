@@ -51,6 +51,10 @@
     "url": "https://github.com/TeleBoxOrg/TeleBox-Plugins/blob/main/autodelcmd/autodelcmd.ts?raw=true",
     "desc": "自动删除命令消息"
   },
+  "autoextend": {
+    "url": "https://github.com/TeleBoxOrg/TeleBox-Plugins/blob/main/autoextend/autoextend.ts?raw=true",
+    "desc": "自动点击机器人延长按钮续期"
+  },
   "autorepeat": {
     "url": "https://github.com/TeleBoxOrg/TeleBox-Plugins/blob/main/autorepeat/autorepeat.ts?raw=true",
     "desc": "智能自动复读机"

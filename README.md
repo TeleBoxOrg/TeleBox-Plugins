@@ -27,6 +27,7 @@ TeleBox-Plugins 是 [TeleBox](https://github.com/TeleBoxOrg/TeleBox) 项目的�
 - `autochangename` - 自动定时修改用户名  
 - `autodel` - 定时删除消息  
 - `autodelcmd` - 自动删除命令消息  
+- `autoextend` - 自动点击机器人延长按钮续期  
 - `autorepeat` - 智能自动复读机  
 - `banana` - Nano-Banana 图像编辑  
 - `bgp` - BGP路由图查询工具  
