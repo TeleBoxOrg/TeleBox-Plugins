@@ -253,6 +253,7 @@ type QuoteArgs = {
   backgroundColor: string;
   emojiBrand: string;
   emojiSuffix: string;
+  fabricateText?: string;
 };
 
 type QuoteUser = {
@@ -280,15 +281,15 @@ function getCommandArgsText(msg: Api.Message, command: string): string {
 
 const QUOTE_EMOJI_BRANDS = new Set(["apple", "google", "twitter", "joypixels", "blob"]);
 
-function isColorToken(arg: string): boolean {
+function isColorToken(arg: string, allowBare = true): boolean {
   if (!arg) return false;
   const lower = arg.toLowerCase();
-  if (lower === "random") return true;
+  if (lower === "random") return allowBare;
   // #rgb / #rrggbb / gradient #aaa/#bbb / //semi
   if (/^#([0-9a-f]{3}|[0-9a-f]{6})(\/#([0-9a-f]{3}|[0-9a-f]{6}))?$/i.test(arg)) return true;
   if (/^\/\/#?([0-9a-f]{3}|[0-9a-f]{6})$/i.test(arg)) return true;
   // bare hex without #
-  if (/^([0-9a-f]{3}|[0-9a-f]{6})(\/([0-9a-f]{3}|[0-9a-f]{6}))?$/i.test(arg)) return true;
+  if (allowBare && /^([0-9a-f]{3}|[0-9a-f]{6})(\/([0-9a-f]{3}|[0-9a-f]{6}))?$/i.test(arg)) return true;
   return false;
 }
 
@@ -305,7 +306,14 @@ function normalizeColorToken(arg: string): string {
 }
 
 function parseArgs(text: string): QuoteArgs {
-  const args = text.trim().split(/\s+/).filter(Boolean);
+  const src = text.trim();
+  // 记录 token 在原文中的位置：造谣正文按原文截取，保留换行与连续空格
+  const tokens = Array.from(src.matchAll(/\S+/g));
+  const args = tokens.map((m) => m[0]);
+  const firstBreak = src.indexOf("\n");
+  // 选项只认首行；换行之后的内容一律是正文
+  const inOptionZone = (j: number) =>
+    j < tokens.length && (firstBreak === -1 || (tokens[j].index ?? 0) < firstBreak);
   const out: QuoteArgs = {
     count: 1,
     reply: false,
@@ -325,6 +333,17 @@ function parseArgs(text: string): QuoteArgs {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     const lower = arg.toLowerCase();
+
+    if (!inOptionZone(i)) {
+      out.fabricateText = src.slice(tokens[i].index).trim();
+      break;
+    }
+    // 独立的 "--" 显式分隔选项与正文（正文以 r/数字/apple 等选项词开头时使用）
+    if (arg === "--") {
+      const rest = src.slice((tokens[i].index ?? 0) + 2).trim();
+      if (rest) out.fabricateText = rest;
+      break;
+    }
 
     if (lower === "r" || lower === "reply") {
       out.reply = true;
@@ -370,7 +389,7 @@ function parseArgs(text: string): QuoteArgs {
       continue;
     }
     if (lower === "scale" || lower === "s") {
-      const next = args[i + 1];
+      const next = inOptionZone(i + 1) && args[i + 1] !== "--" ? args[i + 1] : undefined;
       const s = next ? Number(next) : NaN;
       if (Number.isFinite(s) && s > 0) {
         out.scale = Math.min(20, Math.max(1, s));
@@ -387,7 +406,7 @@ function parseArgs(text: string): QuoteArgs {
       continue;
     }
     if (lower === "bg" || lower === "color" || lower === "background") {
-      const next = args[i + 1];
+      const next = inOptionZone(i + 1) && args[i + 1] !== "--" ? args[i + 1] : undefined;
       if (next && isColorToken(next)) {
         out.backgroundColor = normalizeColorToken(next);
         out.color = out.backgroundColor;
@@ -395,7 +414,7 @@ function parseArgs(text: string): QuoteArgs {
       }
       continue;
     }
-    if (isColorToken(arg)) {
+    if (isColorToken(arg, false)) {
       out.backgroundColor = normalizeColorToken(arg);
       out.color = out.backgroundColor;
       continue;
@@ -417,6 +436,10 @@ function parseArgs(text: string): QuoteArgs {
       out.count = Math.max(-MAX_QUOTE_MESSAGES, Math.min(MAX_QUOTE_MESSAGES, n));
       continue;
     }
+    // Not a known flag → part of fabricate text (造谣模式)
+    // collect all remaining tokens as the custom message text
+    out.fabricateText = src.slice(tokens[i].index).trim();
+    break;
   }
 
   out.emojiSuffix = `${QUOTE_EMOJIS}${EMOJI_SUFFIXES[Math.floor(Math.random() * EMOJI_SUFFIXES.length)]}💜`;
@@ -424,9 +447,7 @@ function parseArgs(text: string): QuoteArgs {
 }
 
 function wantsQuoteHelp(argsText: string): boolean {
-  const t = argsText.trim().toLowerCase();
-  if (!t) return false;
-  return /^(help|\?|h|帮助)$/i.test(t) || /(?:^|\s)(help|\?|帮助)(?:\s|$)/i.test(t);
+  return /^(help|\?|h|帮助)$/i.test(argsText.trim());
 }
 
 function foldSection(title: string, body: string): string {
@@ -487,6 +508,8 @@ function buildQuoteHelpText(): string {
         `<code>${cmd} r 3</code>`,
         `<code>${cmd} stories #231d2b/#372e44</code>`,
         `<code>${cmd} image r hidden scale 3</code>`,
+        `<code>${cmd} 任意文字</code> - 造谣：以被回复者身份显示自定义文字（保留换行）`,
+        `<code>${cmd} r -- 2 个人</code> - 正文以选项词开头时，用 <code>--</code> 或换行与选项分隔`,
         `<code>${cmd} help</code> - 显示本帮助`,
       ].join("\n"),
     ),
@@ -602,7 +625,10 @@ async function ensureFullEntity(client: any, entity: any): Promise<any> {
     try {
       const full = await withTimeout(client.getEntity(entity), QUOTE_RPC_TIMEOUT_MS, "ensureFullEntity");
       return full || entity;
-    } catch { return entity; }
+    } catch (err: any) {
+    console.debug("[quote] getSender failed:", err?.message || err);
+    return entity;
+  }
   }
   return entity;
 }
@@ -901,15 +927,15 @@ async function waitForStableFile(filePath: string, timeoutMs = 8000): Promise<Bu
         }
       }
     } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] waitForStableFile loop error:", err?.message || err);
+    }
     await sleepMs(120);
   }
   try {
     if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return fs.readFileSync(filePath);
   } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] waitForStableFile loop error:", err?.message || err);
+    }
   return undefined;
 }
 
@@ -928,8 +954,8 @@ async function downloadMediaToBuffer(client: any, target: any): Promise<Buffer |
     return undefined;
   } finally {
     try { if (fs.existsSync(mediaPath)) fs.unlinkSync(mediaPath); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup mediaPath failed:", err?.message || err);
+    }
   }
 }
 
@@ -1112,8 +1138,8 @@ async function probeAnimatedInfo(buffer: Buffer): Promise<{ fps: number; duratio
     return { fps: 12, duration: 2 };
   } finally {
     try { if (fs.existsSync(input)) fs.unlinkSync(input); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup input failed:", err?.message || err);
+    }
   }
 }
 
@@ -1155,11 +1181,11 @@ async function convertAnimatedEmojiToPng(buffer: Buffer): Promise<Buffer | undef
     // keep fallback quiet; normal static buffers and unsupported tgs land here
   } finally {
     try { if (fs.existsSync(input)) fs.unlinkSync(input); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup input failed:", err?.message || err);
+    }
     try { if (fs.existsSync(output)) fs.unlinkSync(output); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] waitForStableFile loop error:", err?.message || err);
+    }
   }
 
   try {
@@ -1194,11 +1220,11 @@ async function extractAnimatedFrames(buffer: Buffer, size: number, frameCount: n
     return [];
   } finally {
     try { if (fs.existsSync(input)) fs.unlinkSync(input); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup input failed:", err?.message || err);
+    }
     try { if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true }); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup dir failed:", err?.message || err);
+    }
   }
 }
 
@@ -1293,8 +1319,8 @@ async function probeWebmAlpha(buffer: Buffer): Promise<string> {
     return `probe-failed:${err?.message || err}`;
   } finally {
     try { if (fs.existsSync(input)) fs.unlinkSync(input); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup input failed:", err?.message || err);
+    }
   }
 }
 
@@ -1370,11 +1396,11 @@ async function encodeFramesToWebm(frames: Buffer[], fps = TG_STICKER_FPS): Promi
     return best || Buffer.alloc(0);
   } finally {
     for (const output of outputs) try { if (fs.existsSync(output)) fs.unlinkSync(output); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup output failed:", err?.message || err);
+    }
     try { if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true }); } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] cleanup dir failed:", err?.message || err);
+    }
   }
 }
 async function generateAnimatedQuoteWebm(quoteMessages: any[], args: QuoteArgs): Promise<{ image: Buffer; ext: string; width?: number; height?: number; duration?: number }> {
@@ -1467,8 +1493,8 @@ async function generateAnimatedQuoteWebm(quoteMessages: any[], args: QuoteArgs):
     width = probe.width;
     height = probe.height;
   } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] waitForStableFile loop error:", err?.message || err);
+    }
   const encoded = await encodeFramesToWebm(rendered, fps);
   const tprobe = Date.now();
   const alphaProbe = await probeWebmAlpha(encoded);
@@ -1650,6 +1676,11 @@ async function toQuoteMessage(msg: Api.Message, args: QuoteArgs): Promise<any> {
   const fwd = await forwardedSource(msg);
   const effectiveEntity = fwd?.entity ?? entity;
   const effectiveName = fwd?.name || displayName(effectiveEntity);
+  // 造谣模式：保留发送者信息，替换消息文本为自定义内容
+  const text = args.fabricateText || messageText(msg);
+  const entities = args.fabricateText ? [] as any[] : convertEntities(msg);
+  const caption = args.fabricateText ? text : messageText(msg);
+  const caption_entities = args.fabricateText ? [] as any[] : convertEntities(msg);
   const avatarClient = (msg as any).client ?? await getGlobalClient().catch(() => undefined);
   const [avatarBuffer, media, replyMessage] = await Promise.all([
     fwd && !fwd.anonymous && fwd.entity
@@ -1677,10 +1708,10 @@ async function toQuoteMessage(msg: Api.Message, args: QuoteArgs): Promise<any> {
     avatar: !args.hidden && !!avatarBuffer,
     avatarBuffer: args.hidden ? undefined : avatarBuffer,
     avatarScale: args.scale,
-    text: messageText(msg),
-    entities: convertEntities(msg),
-    caption: messageText(msg),
-    caption_entities: convertEntities(msg),
+    text,
+    entities,
+    caption,
+    caption_entities,
     replyMessage,
     forward: fwd ? { label: fwd.name || "Forwarded message" } : undefined,
     mediaBuffer: media.mediaBuffer,
@@ -1701,6 +1732,10 @@ async function toQuoteMessage(msg: Api.Message, args: QuoteArgs): Promise<any> {
 
 async function collectMessages(msg: Api.Message, args: QuoteArgs): Promise<Api.Message[]> {
   const reply = await withTimeout(safeGetReplyMessage(msg), QUOTE_RPC_TIMEOUT_MS, "collectMessages.getReply").catch(() => undefined);
+  // 造谣模式：只取回复的那一条消息
+  if (args.fabricateText) {
+    return reply ? [reply] : [msg];
+  }
   const count = args.count || 1;
 
   const peer = (msg as any).inputChat ?? (msg as any).peerId ?? (msg as any).chatId;
@@ -1776,8 +1811,8 @@ async function editProgress(msg: Api.Message, text: string, parseMode?: "html" |
         "editProgress.reply",
       );
     } catch (err: any) {
-    console.debug("[quote] waitForStableFile loop error:", err?.message || err);
-  }
+      console.debug("[quote] waitForStableFile loop error:", err?.message || err);
+    }
   }
 }
 
