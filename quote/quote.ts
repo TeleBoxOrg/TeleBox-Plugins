@@ -34,7 +34,7 @@ const TG_STICKER_MAX_FRAMES = 100;
 const TG_STICKER_MAX_BYTES = 512 * 1024;
 const WEBM_CRF_STEPS = [38, 44, 50, 56];
 
-const QUOTE_PLUGIN_VERSION = "1.12";
+const QUOTE_PLUGIN_VERSION = "1.13";
 const QUOTE_BASE_URL = "https://raw.githubusercontent.com/TeleBoxOrg/TeleBox-Plugins/main/quote";
 const QUOTE_ASSETS_BASE_URL = "https://raw.githubusercontent.com/LyoSU/quote-api/master/assets";
 const QUOTE_VENDOR_DIR = path.join(quotePluginDir(), "quote", "vendor");
@@ -152,12 +152,12 @@ async function ensureQuoteAssets(): Promise<void> {
   }
 
   if (currentVersion !== QUOTE_PLUGIN_VERSION) {
-    const missingVendor = QUOTE_DEP_FILES.filter((rel) => !fs.existsSync(path.join(quoteDir, rel)));
-    if (missingVendor.length > 0) {
-      console.warn("quote loader installing missing vendor", { from: currentVersion || undefined, to: QUOTE_PLUGIN_VERSION, count: missingVendor.length });
-      for (const rel of missingVendor) {
-        await downloadFileIfMissingOrChanged(`${QUOTE_BASE_URL}/${rel}`, path.join(quoteDir, rel));
-      }
+    // Refresh every vendor file on a version bump (content-compare skips
+    // unchanged ones) so upstream fixes reach existing installs, not just
+    // missing files.
+    console.warn("quote loader refreshing vendor", { from: currentVersion || undefined, to: QUOTE_PLUGIN_VERSION, count: QUOTE_DEP_FILES.length });
+    for (const rel of QUOTE_DEP_FILES) {
+      await downloadFileIfMissingOrChanged(`${QUOTE_BASE_URL}/${rel}`, path.join(quoteDir, rel));
     }
     fs.mkdirSync(quoteDir, { recursive: true });
     fs.writeFileSync(versionFile, QUOTE_PLUGIN_VERSION);
