@@ -1424,6 +1424,7 @@ async function handleListPageCallback(ev: CallbackQueryEvent) {
     const chunks = splitListText(text);
     await ev.answer();
     await ev.edit({
+      message: ev.messageId,
       text: chunks[0],
       parseMode: "html",
       ...(buttons ? { buttons } : {}),
