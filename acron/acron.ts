@@ -6,7 +6,7 @@ import { Button } from "teleproto/tl/custom/button";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { cronManager } from "@utils/cronManager";
 import * as cron from "cron";
-import { openStore, type Store } from "@utils/lowdbStore";
+import * as fs from "fs";
 import * as path from "path";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { safeGetMessages, safeGetReplyMessage } from "@utils/safeGetMessages";
@@ -18,6 +18,115 @@ import {
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0];
+
+// 核心版本兼容（2026-12-12，用户反馈「升级后 acron 死了」）：
+// tpm 启动时自动更新插件，旧核心（lowdb 7、没有 @utils/lowdbStore）的用户也会拿到这份文件，
+// 静态 import 新核心存储层会让整个插件在旧核心上 import 即死。
+// 优先新核心存储层（jsonl 迁移、进程级 registry）；旧核心回落 lowdb 7 的 JSONFilePreset；
+// 两者都没有时回落纯 fs JSON 读写。三种都保持同样的 .data + write() 表面。
+type CompatStore<T> = { data: T; write(): Promise<void> };
+
+// lowdb 8 会把 .json 迁成 .jsonl（首行全量快照，后续行 RFC 6902 patch）。
+// 回落旧核心存储时若只看到 .jsonl，先把它回放成 .json，降级不丢任务；
+// 全部行回放成功才删 .jsonl，保持单一数据源；回放不动的行保留原文件待人工恢复。
+function restoreLegacyFromJsonl(file: string): void {
+  try {
+    if (fs.existsSync(file)) return;
+    const jsonl = file.endsWith(".json")
+      ? file.slice(0, -".json".length) + ".jsonl"
+      : file + ".jsonl";
+    if (!fs.existsSync(jsonl)) return;
+    const lines = fs
+      .readFileSync(jsonl, "utf8")
+      .split("\n")
+      .filter((l) => l.trim() !== "");
+    if (lines.length === 0) return;
+    const doc: any = JSON.parse(lines[0]);
+    if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return;
+    const unescapeToken = (t: string) => t.replace(/~1/g, "/").replace(/~0/g, "~");
+    let complete = true;
+    for (let i = 1; i < lines.length; i++) {
+      try {
+        const ops = JSON.parse(lines[i]);
+        if (!Array.isArray(ops)) throw new Error("not a patch line");
+        for (const op of ops) {
+          const tokens = String(op.path || "")
+            .slice(1)
+            .split("/")
+            .map(unescapeToken);
+          if (tokens.length === 0 || tokens.some((t) => t === "__proto__"))
+            throw new Error("bad path");
+          let node: any = doc;
+          for (let d = 0; d < tokens.length - 1; d++) {
+            node = Array.isArray(node) ? node[Number(tokens[d])] : node[tokens[d]];
+            if (node == null) throw new Error("path missing");
+          }
+          const key = tokens[tokens.length - 1];
+          if (Array.isArray(node)) {
+            const idx = Number(key);
+            if (op.op === "add") node.splice(idx, 0, op.value);
+            else if (op.op === "remove") node.splice(idx, 1);
+            else node[idx] = op.value;
+          } else if (op.op === "remove") delete node[key];
+          else node[key] = op.value;
+        }
+      } catch {
+        complete = false;
+        break;
+      }
+    }
+    const tmp = file + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(doc));
+    fs.renameSync(tmp, file);
+    if (complete) fs.unlinkSync(jsonl);
+  } catch {
+    // 读回失败就保持原样，下面用默认值重建，绝不抛错弄死插件。
+  }
+}
+
+function openPlainStore<T extends object>(file: string, init: T): CompatStore<T> {
+  let data: T = init;
+  try {
+    if (fs.existsSync(file)) data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    data = init;
+  }
+  return {
+    get data() {
+      return data;
+    },
+    set data(next: T) {
+      data = next;
+    },
+    async write() {
+      const tmp = file + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(data));
+      fs.renameSync(tmp, file);
+    },
+  };
+}
+
+async function openStore<T extends object>(
+  file: string,
+  init: T,
+): Promise<CompatStore<T>> {
+  try {
+    const mod: any = await import("@utils/lowdbStore");
+    if (typeof mod?.openStore === "function")
+      return await mod.openStore(file, init);
+  } catch {
+    // 旧核心没有存储层，往下走 lowdb 7。
+  }
+  restoreLegacyFromJsonl(file);
+  try {
+    // @ts-ignore lowdb/node 只存在于旧核心（lowdb 7），新核心故意走不进来
+    const { JSONFilePreset } = await import("lowdb/node");
+    return (await JSONFilePreset(file, init as any)) as unknown as CompatStore<T>;
+  } catch {
+    // lowdb 8 删了 lowdb/node 而核心又没有存储层：纯 fs 兜底。
+    return openPlainStore(file, init);
+  }
+}
 
 const filePath = path.join(
   createDirectoryInAssets("acron"),
