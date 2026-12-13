@@ -112,8 +112,9 @@ async function openStore<T extends object>(
 ): Promise<CompatStore<T>> {
   try {
     const mod: any = await import("@utils/lowdbStore");
-    if (typeof mod?.openStore === "function")
-      return await mod.openStore(file, init);
+    //  loader 把 .ts 编成 CJS，命名导出可能落在 default 上，两种都认。
+    const open = mod?.openStore ?? mod?.default?.openStore;
+    if (typeof open === "function") return await open(file, init);
   } catch {
     // 旧核心没有存储层，往下走 lowdb 7。
   }
