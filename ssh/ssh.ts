@@ -1,10 +1,10 @@
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
-import { createDirectoryInTemp, resolvePluginAssetFile } from "@utils/pathHelpers";
+import { createDirectoryInAssets, createDirectoryInTemp, resolvePluginAssetFile } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads.js";
-import { openStore, type Store } from "@utils/lowdbStore";
+import { openStore } from "@utils/lowdbStore";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -13,11 +13,6 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { ZipArchive } from "archiver";
 import dayjs from "dayjs";
-import crypto from "crypto";
-
-// SSH2模块直接导入 - 跳过类型检查
-// @ts-ignore
-import { Client as SSH2Client } from 'ssh2';
 
 import { htmlEscape } from "@utils/htmlEscape";
 
@@ -145,6 +140,98 @@ const validatePassword = (password: string): boolean => {
   return password.length >= 8;
 };
 
+const SSH_DIR = "/root/.ssh";
+const AUTHORIZED_KEYS = `${SSH_DIR}/authorized_keys`;
+const SSHD_CONFIG = "/etc/ssh/sshd_config";
+
+// on/off 参数统一解析，返回 true=开 false=关 null=无效
+function parseOnOff(mode: string | undefined): boolean | null {
+  if (mode === "on" || mode === "enable" || mode === "yes") return true;
+  if (mode === "off" || mode === "disable" || mode === "no") return false;
+  return null;
+}
+
+function readAuthorizedKeyLines(): string[] {
+  if (!fs.existsSync(AUTHORIZED_KEYS)) return [];
+  return fs.readFileSync(AUTHORIZED_KEYS, "utf8").split("\n")
+    .map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+}
+
+function ensureSshPerms(): void {
+  fs.mkdirSync(SSH_DIR, { recursive: true, mode: 0o700 });
+  fs.chmodSync(SSH_DIR, 0o700);
+  if (fs.existsSync(AUTHORIZED_KEYS)) fs.chmodSync(AUTHORIZED_KEYS, 0o600);
+}
+
+function backupWithTimestamp(file: string): string {
+  const ts = dayjs().format("YYYYMMDD_HHmmss");
+  try { fs.copyFileSync(file, `${file}.backup.${ts}`); } catch { }
+  return ts;
+}
+
+// 私钥存档目录：gen 生成的密钥对存这里，keys export 才能导出私钥/ppk
+function keyArchiveDir(): string {
+  const dir = createDirectoryInAssets("ssh/keys");
+  try { fs.chmodSync(dir, 0o700); } catch { }
+  return dir;
+}
+
+function sanitizeKeyName(name: string): string {
+  return name.replace(/[^A-Za-z0-9_.-]/g, "_") || "key";
+}
+
+// 存档一对密钥：<备注>.key 私钥(600) + <备注>.pub 公钥
+function archiveKeyPair(comment: string, privateKey: string, publicKey: string): void {
+  const dir = keyArchiveDir();
+  const base = sanitizeKeyName(comment);
+  fs.writeFileSync(path.join(dir, `${base}.key`), privateKey, { mode: 0o600 });
+  fs.chmodSync(path.join(dir, `${base}.key`), 0o600);
+  fs.writeFileSync(path.join(dir, `${base}.pub`), publicKey.trim() + "\n", { mode: 0o644 });
+}
+
+// 按公钥数据字段找存档私钥，找不到返回 null（旧密钥/hatch 等无存档）
+function findArchivedPrivate(pubData: string): { comment: string; privatePath: string } | null {
+  const dir = keyArchiveDir();
+  for (const file of fs.readdirSync(dir)) {
+    if (!file.endsWith(".pub")) continue;
+    const parts = fs.readFileSync(path.join(dir, file), "utf8").trim().split(/\s+/);
+    if (parts[1] === pubData) {
+      const privatePath = path.join(dir, file.replace(/\.pub$/, ".key"));
+      if (fs.existsSync(privatePath)) return { comment: file.replace(/\.pub$/, ""), privatePath };
+    }
+  }
+  return null;
+}
+
+// 私钥转 PuTTY ppk（FinalShell 兼容），puttygen 缺失时尝试安装
+async function convertToPpk(privatePath: string, ppkPath: string): Promise<boolean> {
+  try {
+    try { await execFileAsync("puttygen", ["--version"]); }
+    catch {
+      await execFileAsync("apt-get", ["update"]);
+      await execFileAsync("apt-get", ["install", "-y", "putty-tools"]);
+    }
+    await execFileAsync("puttygen", [privatePath, "-o", ppkPath]);
+    return fs.existsSync(ppkPath);
+  } catch (error: any) {
+    console.log(`[ssh] PPK转换失败: ${error.message}`);
+    return false;
+  }
+}
+
+// iptables 开/关端口（TCP+UDP）并尝试持久化
+async function setFirewallPort(port: number, open: boolean): Promise<void> {
+  for (const protocol of ["tcp", "udp"]) {
+    if (open) {
+      await execFileAsync("iptables", ["-I", "INPUT", "-p", protocol, "--dport", String(port), "-j", "ACCEPT"]);
+    } else {
+      try { await execFileAsync("iptables", ["-D", "INPUT", "-p", protocol, "--dport", String(port), "-j", "ACCEPT"]); } catch { }
+      await execFileAsync("iptables", ["-A", "INPUT", "-p", protocol, "--dport", String(port), "-j", "DROP"]);
+    }
+  }
+  try { await saveIptablesRules(); } catch { console.log("[ssh] 无法持久化iptables规则"); }
+}
+
 // 配置键定义
 const CONFIG_KEYS = {
   TARGET_CHAT: "ssh_target_chat",
@@ -164,64 +251,55 @@ const DEFAULT_CONFIG: Record<string, string> = {
 // 配置管理器
 class ConfigManager {
   private static db: any = null;
-  private static initialized = false;
-  private static initLock = false;  // 添加锁防止并发初始化
-  private static configPath: string;
+  private static initPromise: Promise<void> | null = null;
 
   static cleanup(): void {
-    // 引用重置：清空实例级 db / cache / manager 引用，便于 reload 后重新初始化。
     this.db = null;
-    this.initialized = false;
-    this.initLock = false;
-    this.configPath = "";
+    this.initPromise = null;
   }
 
-  private static async init(): Promise<void> {
-    if (this.initialized) return;
-    
-    // 简单的锁机制防止并发初始化
-    while (this.initLock) {
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    
-    if (this.initialized) return;
-    this.initLock = true;
-    
-    try {
-      this.configPath = resolvePluginAssetFile({
+  private static init(): Promise<void> {
+    if (this.db) return Promise.resolve();
+    // 单例 Promise 防并发重复初始化，失败后清掉以便下次重试
+    this.initPromise ??= (async () => {
+      const configPath = resolvePluginAssetFile({
         plugin: "ssh",
         fileName: "ssh_config.json",
         legacyDirs: ["sshkey"],
         legacyFiles: [{ dir: "sshkey", fileName: "sshkey_config.json" }],
       });
-      this.db = await openStore<Record<string, any>>(
-        this.configPath,
-        { ...DEFAULT_CONFIG }
-      );
-      this.initialized = true;
-    } catch (error) {
+      this.db = await openStore<Record<string, any>>(configPath, { ...DEFAULT_CONFIG });
+    })().catch((error) => {
+      this.initPromise = null;
       console.error("[ssh] 初始化配置失败:", error);
-    } finally {
-      this.initLock = false;
-    }
+    });
+    return this.initPromise;
   }
 
   static async get(key: string, defaultValue?: string): Promise<string> {
     await this.init();
     if (!this.db) return defaultValue || DEFAULT_CONFIG[key] || "";
-    const value = this.db.data[key];
-    return value ?? defaultValue ?? DEFAULT_CONFIG[key] ?? "";
+    return this.db.data[key] ?? defaultValue ?? DEFAULT_CONFIG[key] ?? "";
   }
 
   static async set(key: string, value: string): Promise<boolean> {
+    return this.setMany({ [key]: value });
+  }
+
+  static async getAll(): Promise<Record<string, unknown>> {
+    await this.init();
+    return { ...DEFAULT_CONFIG, ...(this.db?.data ?? {}) };
+  }
+
+  static async setMany(patch: Record<string, unknown>): Promise<boolean> {
     await this.init();
     if (!this.db) return false;
     try {
-      this.db.data[key] = value;
+      Object.assign(this.db.data, patch);
       await this.db.write();
       return true;
     } catch (error) {
-      console.error(`[ssh] 设置配置失败 ${key}:`, error);
+      console.error("[ssh] 设置配置失败:", error);
       return false;
     }
   }
@@ -248,59 +326,64 @@ const restartSSHService = async (): Promise<{ success: boolean; command?: string
 };
 
 // SSH配置修改通用函数
-const modifySSHConfig = async (
-  key: string,
-  value: string,
+// 一次改多项 sshd 配置：只备份/写文件/校验一次，校验失败整体回滚
+const modifySSHConfigs = async (
+  entries: Array<[string, string]>,
   backup: boolean = true
 ): Promise<string> => {
   const timestamp = dayjs().format("YYYYMMDD_HHmmss");
-  const configPath = "/etc/ssh/sshd_config";
-
-  if (backup) {
-    fs.copyFileSync(configPath, `${configPath}.backup.${timestamp}`);
+  if (backup) fs.copyFileSync(SSHD_CONFIG, `${SSHD_CONFIG}.backup.${timestamp}`);
+  const original = fs.readFileSync(SSHD_CONFIG, "utf8");
+  let lines = original.split(/\r?\n/);
+  for (const [key, value] of entries) {
+    const keyPattern = new RegExp(`^\\s*#?\\s*${key}\\s+.*$`, "i");
+    let replaced = false;
+    lines = lines.map((line) => {
+      if (!replaced && keyPattern.test(line)) { replaced = true; return `${key} ${value}`; }
+      return line;
+    });
+    if (!replaced) lines.push(`${key} ${value}`);
   }
-
-  const configLine = `${key} ${value}`;
-  const keyPattern = new RegExp(`^\\s*#?\\s*${key}\\s+.*$`, "i");
-  const original = fs.readFileSync(configPath, "utf8");
-  const lines = original.split(/\r?\n/);
-  let replaced = false;
-  const updated = lines.map((line) => {
-    if (!replaced && keyPattern.test(line)) {
-      replaced = true;
-      return configLine;
-    }
-    return line;
-  });
-  if (!replaced) updated.push(configLine);
-  const nextContent = `${updated.join("\n").replace(/\n+$/, "")}\n`;
-  fs.writeFileSync(configPath, nextContent, "utf8");
-
+  fs.writeFileSync(SSHD_CONFIG, `${lines.join("\n").replace(/\n+$/, "")}\n`, "utf8");
   try {
     await execFileAsync("sshd", ["-t"]);
   } catch (error) {
-    fs.writeFileSync(configPath, original, "utf8");
+    fs.writeFileSync(SSHD_CONFIG, original, "utf8");
     throw error;
   }
+  return timestamp;
+};
+
+const modifySSHConfig = (key: string, value: string, backup: boolean = true) =>
+  modifySSHConfigs([[key, value]], backup);
+
+// 改配置 + 重启 sshd 的统一流程，返回备份时间戳
+const applySSHConfigAndRestart = async (entries: Array<[string, string]>): Promise<string> => {
+  const timestamp = await modifySSHConfigs(entries);
+  const restartResult = await restartSSHService();
+  if (!restartResult.success) throw new Error("无法重启SSH服务");
   return timestamp;
 };
 
 const help_text = `🔐 <b>SSH管理插件</b>
 
 <b>密钥管理：</b>
-• <code>${mainPrefix}ssh gen add</code> - 生成新密钥并追加到现有密钥
+• <code>${mainPrefix}ssh gen</code> - 生成新密钥并追加到现有密钥
 • <code>${mainPrefix}ssh gen replace</code> - 生成新密钥并替换所有旧密钥
 • <code>${mainPrefix}ssh keys</code> - 查看当前授权的所有密钥
 • <code>${mainPrefix}ssh keys clear</code> - 清空所有授权密钥
-• <code>${mainPrefix}ssh keys export</code> - 导出所有密钥到文件
+• <code>${mainPrefix}ssh keys export</code> - 导出密钥三件套（公钥/私钥/ppk，甲骨文格式）
 
 <b>服务器配置：</b>
 • <code>${mainPrefix}ssh passwd &lt;新密码&gt;</code> - 修改root密码
 • <code>${mainPrefix}ssh port &lt;端口号&gt;</code> - 修改SSH端口
-• <code>${mainPrefix}ssh pwauth on/off</code> - 开启/关闭密码登录
-• <code>${mainPrefix}ssh keyauth on/off</code> - 开启/关闭密钥登录  
-• <code>${mainPrefix}ssh rootlogin on/off/keyonly</code> - 控制root登录方式
-• <code>${mainPrefix}ssh enableroot &lt;密码&gt;</code> - 启用root账户直接登录
+• <code>${mainPrefix}ssh pwauth on</code> - 开启密码登录
+• <code>${mainPrefix}ssh pwauth off</code> - 关闭密码登录
+• <code>${mainPrefix}ssh keyauth on</code> - 开启密钥登录
+• <code>${mainPrefix}ssh keyauth off</code> - 关闭密钥登录
+• <code>${mainPrefix}ssh rootlogin on</code> - 允许root登录
+• <code>${mainPrefix}ssh rootlogin off</code> - 禁止root登录
+• <code>${mainPrefix}ssh rootlogin keyonly</code> - root仅密钥登录
 • <code>${mainPrefix}ssh open &lt;端口&gt;</code> - 开放防火墙端口
 • <code>${mainPrefix}ssh close &lt;端口&gt;</code> - 关闭防火墙端口
 • <code>${mainPrefix}ssh restart</code> - 重启SSH服务
@@ -309,10 +392,7 @@ const help_text = `🔐 <b>SSH管理插件</b>
 • <code>${mainPrefix}ssh set @username</code> - 设置发送到指定用户
 • <code>${mainPrefix}ssh set me</code> - 重置为默认发送到收藏夹
 • <code>${mainPrefix}ssh info</code> - 查看SSH状态和配置
-
-<b>示例：</b>
-<code>${mainPrefix}ssh gen replace</code> - 生成新密钥并清空旧密钥
-<code>${mainPrefix}ssh keys export</code> - 导出所有密钥到文件`;
+• <code>${mainPrefix}ssh help</code> - 查看帮助`;
 
 class SSHPlugin extends Plugin {
   cleanup(): void {
@@ -384,15 +464,15 @@ class SSHPlugin extends Plugin {
 
       switch (sub) {
         case "gen":
-          // 只支持 gen add 和 gen replace
+          // gen 默认追加，gen replace 替换全部（gen add 兼容旧写法）
           const genMode = args[1]?.toLowerCase();
           if (genMode === "replace") {
             await this.generateSSHKeys(msg, client, "replace");
-          } else if (genMode === "add") {
+          } else if (!genMode || genMode === "add") {
             await this.generateSSHKeys(msg, client, "add");
           } else {
             await msg.edit({
-              text: `❌ <b>无效的生成模式</b>\n\n用法:\n• <code>${mainPrefix}ssh gen add</code> - 生成新密钥并追加\n• <code>${mainPrefix}ssh gen replace</code> - 生成新密钥并替换所有旧密钥`,
+              text: `❌ <b>无效的生成模式</b>\n\n用法:\n• <code>${mainPrefix}ssh gen</code> - 生成新密钥并追加\n• <code>${mainPrefix}ssh gen replace</code> - 生成新密钥并替换所有旧密钥`,
               parseMode: "html"
             });
           }
@@ -430,10 +510,6 @@ class SSHPlugin extends Plugin {
           await this.toggleRootLogin(msg, args[1]);
           break;
 
-        case "enableroot":
-          await this.enableRootAccount(msg, args.slice(1));
-          break;
-
         case "open":
           await this.openPort(msg, args[1]);
           break;
@@ -469,6 +545,18 @@ class SSHPlugin extends Plugin {
     }
   }
 
+  // 解析密钥包发送目标，找不到时回退收藏夹
+  private async resolveTargetPeer(client: any, msg?: Api.Message): Promise<{ peer: any; targetChat: string }> {
+    const targetChat = await ConfigManager.get(CONFIG_KEYS.TARGET_CHAT);
+    if (targetChat === "me") return { peer: "me", targetChat };
+    try {
+      return { peer: await client.getEntity(targetChat), targetChat };
+    } catch {
+      if (msg) await msg.reply({ message: `⚠️ 无法找到指定会话 ${targetChat}，已发送到收藏夹`, parseMode: "html" });
+      return { peer: "me", targetChat };
+    }
+  }
+
   // 生成SSH密钥
   private async generateSSHKeys(msg: Api.Message, client: any, mode: "add" | "replace" = "add"): Promise<void> {
     await msg.edit({ text: "🔄 正在生成SSH密钥对...", parseMode: "html" });
@@ -500,139 +588,68 @@ class SSHPlugin extends Plugin {
         throw new Error("生成的公钥格式无效");
       }
 
-      // 尝试转换为PPK格式
-      let ppkKey = "";
-      try {
-        // 首先检查 puttygen 是否可用
-        try {
-          await execFileAsync("puttygen", ["--version"]);
-        } catch {
-          // puttygen 不可用，尝试安装 putty-tools
-          console.log("[ssh] puttygen 未找到，正在安装 putty-tools...");
-          try {
-            await execFileAsync("apt-get", ["update"]);
-            await execFileAsync("apt-get", ["install", "-y", "putty-tools"]);
-          } catch {
-            throw new Error("无法安装 putty-tools");
-          }
-        }
-        
-        // 转换为PPK格式
-        await execFileAsync("puttygen", [keyPath, "-o", `${keyPath}.ppk`]);
-        ppkKey = fs.readFileSync(`${keyPath}.ppk`, "utf-8");
-        console.log("[ssh] PPK格式密钥生成成功");
-      } catch (error: any) {
-        console.log(`[ssh] PPK转换失败: ${error.message}，跳过PPK格式`);
-      }
+      // 存档私钥，keys export 导出三件套靠它
+      archiveKeyPair(`generated_${timestamp}`, privateKey, publicKey);
+
+      // 甲骨文官方命名：ssh-key-日期.key / .key.pub / .ppk
+      const oracleBase = `ssh-key-${dayjs().format("YYYY-MM-DD")}`;
+      fs.copyFileSync(keyPath, path.join(workDir, `${oracleBase}.key`));
+      fs.copyFileSync(`${keyPath}.pub`, path.join(workDir, `${oracleBase}.key.pub`));
+      const ppkOk = await convertToPpk(keyPath, path.join(workDir, `${oracleBase}.ppk`));
+      const ppkKey = ppkOk ? "ppk" : "";
 
       // 获取服务器信息
       const hostname = os.hostname();
       let ipAddress = "未知";
       try {
-        ipAddress = (await execFileAsync("curl", ["-fsS", "ifconfig.me"])).stdout.trim() || "未知";
+        ipAddress = (await execFileAsync("curl", ["-fsS", "--max-time", "5", "ifconfig.me"])).stdout.trim() || "未知";
       } catch { }
       const sshPort = await ConfigManager.get(CONFIG_KEYS.SSH_PORT, "22");
 
       // 创建信息文件
-      const infoText = `SSH密钥信息\n==================\n生成时间: ${dayjs().format("YYYY-MM-DD HH:mm:ss")}\n服务器: ${hostname}\nIP地址: ${ipAddress}\nSSH端口: ${sshPort}\n\n文件说明\n==================\n- ${keyName}: RSA私钥 (OpenSSH格式)\n- ${keyName}.pub: RSA公钥\n${ppkKey ? `- ${keyName}.ppk: RSA私钥 (PuTTY格式)\n` : ""}\n使用方法\n==================\n1. 保存私钥文件到本地\n2. 设置私钥文件权限: chmod 600 ${keyName}\n3. 使用SSH连接:\n   ssh -i ${keyName} root@${ipAddress} -p ${sshPort}\n${ppkKey ? `\n使用PuTTY/WinSCP:\n   使用 ${keyName}.ppk 文件作为私钥\n` : ""}\n公钥内容\n==================\n${publicKey}`;
+      const infoText = `SSH密钥信息\n==================\n生成时间: ${dayjs().format("YYYY-MM-DD HH:mm:ss")}\n服务器: ${hostname}\nIP地址: ${ipAddress}\nSSH端口: ${sshPort}\n\n文件说明\n==================\n- ${oracleBase}.key: RSA私钥 (OpenSSH格式)\n- ${oracleBase}.key.pub: RSA公钥\n${ppkKey ? `- ${oracleBase}.ppk: RSA私钥 (PuTTY/FinalShell格式)\n` : ""}\n使用方法\n==================\n1. 保存私钥文件到本地\n2. 设置私钥文件权限: chmod 600 ${oracleBase}.key\n3. 使用SSH连接:\n   ssh -i ${oracleBase}.key root@${ipAddress} -p ${sshPort}\n${ppkKey ? `\n使用PuTTY/WinSCP:\n   使用 ${oracleBase}.ppk 文件作为私钥（FinalShell/PuTTY）\n` : ""}\n公钥内容\n==================\n${publicKey}`;
 
       fs.writeFileSync(path.join(workDir, "key_info.txt"), infoText);
 
       // 创建压缩包
       const archivePath = path.join(workDir, "ssh_keys_package.zip");
       await this.createArchive(workDir, archivePath, [
-        keyName,
-        `${keyName}.pub`,
-        ppkKey ? `${keyName}.ppk` : null,
+        `${oracleBase}.key`,
+        `${oracleBase}.key.pub`,
+        ppkKey ? `${oracleBase}.ppk` : null,
         "key_info.txt"
       ].filter(Boolean) as string[]);
 
-      // 检查是否为首次生成密钥
-      const isFirstTime = !fs.existsSync("/root/.ssh/authorized_keys") || 
-                          fs.readFileSync("/root/.ssh/authorized_keys", "utf-8").trim() === "";
-      
-      // 更新authorized_keys - 改进的方式并设置正确权限
-      fs.mkdirSync("/root/.ssh", { recursive: true, mode: 0o700 });
-      
+      const isFirstTime = !fs.existsSync(AUTHORIZED_KEYS) ||
+        fs.readFileSync(AUTHORIZED_KEYS, "utf-8").trim() === "";
+
       if (isFirstTime) {
         await msg.edit({ text: "🔄 首次生成密钥，正在设置SSH环境...", parseMode: "html" });
-        
-        // 首次设置，确保所有权限正确
-        fs.chmodSync("/root/.ssh", 0o700);
-        
-        // 创建authorized_keys文件并设置权限
-        fs.writeFileSync("/root/.ssh/authorized_keys", publicKey + "\n");
-        fs.chmodSync("/root/.ssh/authorized_keys", 0o600);
-        
-        // 设置SSH配置目录的所有者
-        fs.chownSync("/root/.ssh", 0, 0);
-        fs.chownSync("/root/.ssh/authorized_keys", 0, 0);
-        
+        ensureSshPerms();
+        fs.writeFileSync(AUTHORIZED_KEYS, publicKey + "\n");
+        fs.chownSync(SSH_DIR, 0, 0);
+        fs.chownSync(AUTHORIZED_KEYS, 0, 0);
       } else if (mode === "replace") {
-        // 替换模式：备份旧密钥后替换
-        const backupTimestamp = dayjs().format("YYYYMMDD_HHmmss");
-        try {
-          fs.copyFileSync(
-            "/root/.ssh/authorized_keys",
-            `/root/.ssh/authorized_keys.backup.${backupTimestamp}`,
-          );
-        } catch {}
-        
+        backupWithTimestamp(AUTHORIZED_KEYS);
         await msg.edit({ text: "🔄 正在替换密钥...", parseMode: "html" });
-        // 直接写入公钥，确保格式正确
-        fs.writeFileSync("/root/.ssh/authorized_keys", publicKey + "\n");
-        
+        fs.writeFileSync(AUTHORIZED_KEYS, publicKey + "\n");
+      } else if (readAuthorizedKeyLines().some((l) => l.split(/\s+/)[1] === keyParts[1])) {
+        await msg.edit({ text: "⚠️ 密钥已存在，跳过添加...", parseMode: "html" });
       } else {
-        // 追加模式：检查密钥是否已存在
-        let existingKeys = "";
-        try {
-          existingKeys = fs.readFileSync("/root/.ssh/authorized_keys", "utf-8");
-        } catch {}
-        
-        // 检查密钥是否已存在（通过比较公钥数据部分）
-        const newKeyData = keyParts[1];
-        if (existingKeys.includes(newKeyData)) {
-          await msg.edit({ text: "⚠️ 密钥已存在，跳过添加...", parseMode: "html" });
-        } else {
-          // 追加新密钥
-          fs.appendFileSync("/root/.ssh/authorized_keys", publicKey + "\n");
-        }
+        fs.appendFileSync(AUTHORIZED_KEYS, publicKey + "\n");
       }
-      
-      // 确保权限始终正确
-      fs.chmodSync("/root/.ssh", 0o700);
-      fs.chmodSync("/root/.ssh/authorized_keys", 0o600);
-      
-      // 如果是首次生成，还需要确保SSH服务配置
+      ensureSshPerms();
+
       if (isFirstTime) {
         await msg.edit({ text: "🔄 首次设置，正在优化SSH配置...", parseMode: "html" });
-        
-        // 确保SSH服务允许密钥认证
         try {
-          await modifySSHConfig("PubkeyAuthentication", "yes", false);
-          await modifySSHConfig("AuthorizedKeysFile", "/root/.ssh/authorized_keys", false);
+          await modifySSHConfigs([["PubkeyAuthentication", "yes"], ["AuthorizedKeysFile", AUTHORIZED_KEYS]], false);
         } catch (configError) {
           console.log("[ssh] SSH配置优化失败，但密钥已正确设置:", configError);
         }
       }
 
-      // 获取目标会话
-      const targetChat = await ConfigManager.get(CONFIG_KEYS.TARGET_CHAT);
-      let peer: any;
-
-      if (targetChat === "me") {
-        peer = "me";
-      } else {
-        try {
-          peer = await client.getEntity(targetChat);
-        } catch {
-          peer = "me";
-          await msg.reply({ 
-            message: `⚠️ 无法找到指定会话 ${targetChat}，已发送到收藏夹`,
-            parseMode: "html"
-          });
-        }
-      }
+      const { peer, targetChat } = await this.resolveTargetPeer(client, msg);
 
       // 发送文件
       await client.sendFile(peer, {
@@ -649,11 +666,7 @@ class SSHPlugin extends Plugin {
       const modeText = mode === "replace" ? "已替换所有旧密钥" : "已追加到现有密钥";
       
       // 验证密钥是否正确添加
-      let keyCount = 0;
-      try {
-        const keysContent = fs.readFileSync("/root/.ssh/authorized_keys", "utf-8");
-        keyCount = keysContent.trim().split('\n').filter(line => line.trim() && !line.startsWith('#')).length;
-      } catch {}
+      const keyCount = readAuthorizedKeyLines().length;
 
       // 生成状态消息
       let setupMessage = "";
@@ -662,19 +675,12 @@ class SSHPlugin extends Plugin {
       }
       
       await msg.edit({
-        text: `✅ <b>SSH密钥生成成功</b>\n\n📁 密钥包已发送到: ${targetChat === "me" ? "收藏夹" : htmlEscape(targetChat)}\n🔑 公钥${modeText}\n📊 当前共有 ${keyCount} 个授权密钥\n\n<b>服务器信息：</b>\n🖥️ 主机: ${htmlEscape(hostname)}\n🌐 IP: ${htmlEscape(ipAddress)}\n🔌 端口: ${htmlEscape(sshPort)}\n\n<b>连接命令：</b>\n<code>ssh -i ${htmlEscape(keyName)} root@${htmlEscape(ipAddress)} -p ${htmlEscape(sshPort)}</code>${setupMessage}\n\n💡 <b>提示：</b>\n• 请下载并保存私钥文件\n• 本地设置权限: <code>chmod 600 ${htmlEscape(keyName)}</code>\n• 使用 <code>${htmlEscape(mainPrefix)}ssh keys</code> 查看所有密钥`,
+        text: `✅ <b>SSH密钥生成成功</b>\n\n📁 密钥包已发送到: ${targetChat === "me" ? "收藏夹" : htmlEscape(targetChat)}\n🔑 公钥${modeText}\n📊 当前共有 ${keyCount} 个授权密钥\n\n<b>服务器信息：</b>\n🖥️ 主机: ${htmlEscape(hostname)}\n🌐 IP: ${htmlEscape(ipAddress)}\n🔌 端口: ${htmlEscape(sshPort)}\n\n<b>连接命令：</b>\n<code>ssh -i ${htmlEscape(oracleBase)}.key root@${htmlEscape(ipAddress)} -p ${htmlEscape(sshPort)}</code>${setupMessage}\n\n💡 <b>提示：</b>\n• 请下载并保存私钥文件\n• 本地设置权限: <code>chmod 600 ${htmlEscape(oracleBase)}.key</code>\n• 使用 <code>${htmlEscape(mainPrefix)}ssh keys</code> 查看所有密钥`,
         parseMode: "html"
       });
 
-      // 清理临时文件
+    } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
-
-    } catch (error: any) {
-      // 清理临时文件
-      if (fs.existsSync(workDir)) {
-        fs.rmSync(workDir, { recursive: true, force: true });
-      }
-      throw error;
     }
   }
 
@@ -695,8 +701,7 @@ class SSHPlugin extends Plugin {
       }
 
       // 读取并解析密钥
-      const lines = fs.readFileSync(authorizedKeysPath, "utf8")
-        .trim().split("\n").filter((line) => line.trim() && !line.startsWith("#"));
+      const lines = readAuthorizedKeyLines();
       
       if (lines.length === 0) {
         await msg.edit({
@@ -787,21 +792,11 @@ class SSHPlugin extends Plugin {
     await msg.edit({ text: "⚠️ 正在清空所有授权密钥...", parseMode: "html" });
 
     try {
-      const authorizedKeysPath = "/root/.ssh/authorized_keys";
-      
-      // 备份现有密钥
-      const timestamp = dayjs().format("YYYYMMDD_HHmmss");
-      try {
-        fs.copyFileSync(authorizedKeysPath, `${authorizedKeysPath}.backup.${timestamp}`);
-      } catch {
-        // 文件不存在时忽略备份错误
-      }
-
-      // 清空密钥文件
-      fs.mkdirSync("/root/.ssh", { recursive: true, mode: 0o700 });
-      fs.chmodSync("/root/.ssh", 0o700);
+      const authorizedKeysPath = AUTHORIZED_KEYS;
+      const timestamp = backupWithTimestamp(authorizedKeysPath);
+      ensureSshPerms();
       fs.writeFileSync(authorizedKeysPath, "", { mode: 0o600 });
-      fs.chmodSync(authorizedKeysPath, 0o600);
+      ensureSshPerms();
 
       await msg.edit({
         text: `✅ <b>授权密钥已清空</b>\n\n🗂️ 备份文件: <code>${authorizedKeysPath}.backup.${timestamp}</code>\n\n⚠️ <b>警告:</b> 所有SSH密钥登录已失效，请确保有其他方式访问服务器`,
@@ -813,26 +808,14 @@ class SSHPlugin extends Plugin {
     }
   }
 
-  // 导出授权密钥
+  // 导出密钥三件套（甲骨文格式）：.key 私钥 + .key.pub 公钥 + .ppk FinalShell兼容
   private async exportAuthorizedKeys(msg: Api.Message): Promise<void> {
-    await msg.edit({ text: "🔄 正在导出授权密钥...", parseMode: "html" });
+    await msg.edit({ text: "🔄 正在导出密钥...", parseMode: "html" });
 
+    let workDir = "";
     try {
-      const authorizedKeysPath = "/root/.ssh/authorized_keys";
-      
-      // 检查文件是否存在
-      if (!fs.existsSync(authorizedKeysPath)) {
-        await msg.edit({
-          text: "❌ <b>未找到授权密钥文件</b>\n\n文件路径: <code>/root/.ssh/authorized_keys</code>\n状态: 不存在",
-          parseMode: "html"
-        });
-        return;
-      }
-
-      // 读取密钥内容
-      const keysContent = fs.readFileSync(authorizedKeysPath, "utf8").trim();
-      
-      if (!keysContent) {
+      const lines = readAuthorizedKeyLines();
+      if (lines.length === 0) {
         await msg.edit({
           text: "📋 <b>授权密钥为空</b>\n\n当前没有任何授权密钥可导出",
           parseMode: "html"
@@ -840,92 +823,82 @@ class SSHPlugin extends Plugin {
         return;
       }
 
-      const lines = keysContent.split('\n').filter(line => line.trim() && !line.startsWith('#'));
-      
-      // 获取服务器信息
-      const hostname = os.hostname();
-      const timestamp = dayjs().format("YYYYMMDD_HHmmss");
-      
-      // 创建导出文件
-      const workDir = path.join(createDirectoryInTemp("ssh_export"), `keys_${timestamp}`);
-      fs.mkdirSync(workDir, { recursive: true });
-      
-      // 生成导出内容
-      const exportContent = `# SSH授权密钥导出文件
-# 导出时间: ${dayjs().format("YYYY-MM-DD HH:mm:ss")}
-# 服务器: ${hostname}
-# 密钥数量: ${lines.length}
-# 文件路径: /root/.ssh/authorized_keys
-#
-# 使用方法:
-# 1. 将此文件内容追加到目标服务器的 ~/.ssh/authorized_keys 文件
-# 2. 确保文件权限正确: chmod 600 ~/.ssh/authorized_keys
-# 3. 确保目录权限正确: chmod 700 ~/.ssh
-#
-# 注意: 请妥善保管此文件，它包含可以访问服务器的公钥信息
-#
+      // 按公钥匹配私钥存档；无存档的（旧密钥等）无法导出私钥
+      const archived: Array<{ line: string; comment: string; privatePath: string }> = [];
+      const missing: string[] = [];
+      for (const line of lines) {
+        const parts = line.split(/\s+/);
+        const found = parts[1] ? findArchivedPrivate(parts[1]) : null;
+        if (found) archived.push({ line, ...found });
+        else missing.push(parts.slice(2).join(" ") || parts[0] || "未知");
+      }
 
-${keysContent}`;
-
-      const exportPath = path.join(workDir, "authorized_keys_export.txt");
-      fs.writeFileSync(exportPath, exportContent);
-
-      // 同时创建纯密钥文件（无注释）
-      const pureKeysPath = path.join(workDir, "authorized_keys");
-      fs.writeFileSync(pureKeysPath, keysContent);
-
-      // 创建压缩包
-      const archivePath = path.join(workDir, "ssh_keys_export.zip");
-      await this.createArchive(workDir, archivePath, [
-        "authorized_keys_export.txt",
-        "authorized_keys"
-      ]);
-
-      // 获取目标会话并发送文件
-      const client = await getGlobalClient();
-      if (!client) {
+      if (archived.length === 0) {
         await msg.edit({
-          text: `✅ <b>密钥导出完成</b>\n\n📊 密钥数量: ${lines.length}\n📁 文件已生成，但无法发送\n\n请检查客户端连接`,
+          text: `⚠️ <b>没有可导出的私钥</b>\n\n当前 ${lines.length} 个授权密钥均无私钥存档（${missing.map(htmlEscape).join("、")}），只能看到公钥，无法导出私钥和 ppk。\n\n💡 用 <code>${mainPrefix}ssh gen</code> 生成新密钥对后，私钥会自动存档，再用 <code>${mainPrefix}ssh keys export</code> 即可导出三件套。`,
           parseMode: "html"
         });
         return;
       }
 
-      const targetChat = await ConfigManager.get(CONFIG_KEYS.TARGET_CHAT);
-      let peer: any;
+      const hostname = os.hostname();
+      const dateStr = dayjs().format("YYYY-MM-DD");
+      const timestamp = dayjs().format("YYYYMMDD_HHmmss");
+      workDir = path.join(createDirectoryInTemp("ssh_export"), `keys_${timestamp}`);
+      fs.mkdirSync(workDir, { recursive: true });
 
-      if (targetChat === "me") {
-        peer = "me";
-      } else {
-        try {
-          peer = await client.getEntity(targetChat);
-        } catch {
-          peer = "me";
+      const files: string[] = [];
+      const fileList: string[] = [];
+      for (let i = 0; i < archived.length; i++) {
+        const base = archived.length === 1 ? `ssh-key-${dateStr}` : `ssh-key-${dateStr}-${i + 1}`;
+        fs.copyFileSync(archived[i].privatePath, path.join(workDir, `${base}.key`));
+        fs.chmodSync(path.join(workDir, `${base}.key`), 0o600);
+        fs.writeFileSync(path.join(workDir, `${base}.key.pub`), archived[i].line + "\n");
+        files.push(`${base}.key`, `${base}.key.pub`);
+        fileList.push(`${base}.key（私钥）`, `${base}.key.pub（公钥）`);
+        if (await convertToPpk(archived[i].privatePath, path.join(workDir, `${base}.ppk`))) {
+          files.push(`${base}.ppk`);
+          fileList.push(`${base}.ppk（FinalShell/PuTTY）`);
         }
       }
 
-      // 发送导出文件
+      // 使用说明，和 gen 包里的 key_info.txt 同格式
+      let ipAddress = "未知";
+      try {
+        ipAddress = (await execFileAsync("curl", ["-fsS", "--max-time", "5", "ifconfig.me"])).stdout.trim() || "未知";
+      } catch { }
+      const sshPort = await ConfigManager.get(CONFIG_KEYS.SSH_PORT, "22");
+      const firstBase = archived.length === 1 ? `ssh-key-${dateStr}` : `ssh-key-${dateStr}-1`;
+      const infoText = `SSH密钥信息\n==================\n导出时间: ${dayjs().format("YYYY-MM-DD HH:mm:ss")}\n服务器: ${hostname}\nIP地址: ${ipAddress}\nSSH端口: ${sshPort}\n\n文件说明\n==================\n${fileList.map((f) => `- ${f}`).join("\n")}\n- key_info.txt: 使用说明\n\n使用方法\n==================\n1. 保存私钥文件到本地\n2. 设置私钥文件权限: chmod 600 ${firstBase}.key\n3. 使用SSH连接:\n   ssh -i ${firstBase}.key root@${ipAddress} -p ${sshPort}\n\n使用FinalShell/PuTTY:\n   使用 .ppk 文件作为私钥导入\n\n公钥内容\n==================\n${archived.map((a) => a.line).join("\n")}`;
+      fs.writeFileSync(path.join(workDir, "key_info.txt"), infoText);
+      files.push("key_info.txt");
+      fileList.push("key_info.txt（使用说明）");
+
+      const archiveName = "ssh_keys_package.zip";
+      const archivePath = path.join(workDir, archiveName);
+      await this.createArchive(workDir, archivePath, files);
+
+      const client = await getGlobalClient();
+      if (!client) {
+        await msg.edit({ text: "✅ <b>密钥导出完成</b>\n\n文件已生成，但无法发送，请检查客户端连接", parseMode: "html" });
+        return;
+      }
+      const { peer, targetChat } = await this.resolveTargetPeer(client);
+      const missingText = missing.length ? `\n⚠️ 无私钥存档未导出：${missing.map(htmlEscape).join("、")}` : "";
       await client.sendFile(peer, {
-        file: new CustomFile(
-          "ssh_keys_export.zip",
-          fs.statSync(archivePath).size,
-          "",
-          fs.readFileSync(archivePath)
-        ),
-        caption: `📦 <b>SSH密钥导出包</b>\n\n🖥️ 服务器: ${hostname}\n📊 密钥数量: ${lines.length}\n📅 导出时间: ${dayjs().format("YYYY-MM-DD HH:mm:ss")}\n\n📁 <b>包含文件:</b>\n• authorized_keys_export.txt (带注释说明)\n• authorized_keys (纯密钥文件)\n\n⚠️ <b>安全提示:</b> 请妥善保管密钥文件`,
+        file: new CustomFile(archiveName, fs.statSync(archivePath).size, "", fs.readFileSync(archivePath)),
+        caption: `🔐 <b>SSH密钥包</b>\n\n🖥️ 服务器: ${htmlEscape(hostname)}\n📅 导出时间: ${dayjs().format("YYYY-MM-DD HH:mm:ss")}\n\n📁 <b>包含文件:</b>\n${fileList.map((f) => `• ${htmlEscape(f)}`).join("\n")}${missingText}\n\n⚠️ <b>安全提示:</b> 私钥请妥善保管，不要外传`,
         parseMode: "html"
       });
 
       await msg.edit({
-        text: `✅ <b>密钥导出成功</b>\n\n📊 导出密钥数量: ${lines.length}\n📁 文件已发送到: ${targetChat === "me" ? "收藏夹" : htmlEscape(targetChat)}\n\n💡 <b>文件说明:</b>\n• 带注释的完整导出文件\n• 纯净的authorized_keys文件\n• 可直接用于其他服务器配置`,
+        text: `✅ <b>密钥导出成功</b>\n\n📁 文件已发送到: ${targetChat === "me" ? "收藏夹" : htmlEscape(targetChat)}\n🔑 导出 ${archived.length} 对密钥三件套${missingText}`,
         parseMode: "html"
       });
-
-      // 清理临时文件
-      fs.rmSync(workDir, { recursive: true, force: true });
-
     } catch (error: any) {
-      throw new Error(`导出授权密钥失败: ${error.message}`);
+      throw new Error(`导出密钥失败: ${error.message}`);
+    } finally {
+      if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
     }
   }
 
@@ -1002,21 +975,9 @@ ${keysContent}`;
       
       await msg.edit({ text: `🔄 SSH配置已更新，正在开放防火墙端口 ${port}...`, parseMode: "html" });
       
-      // 自动开放新端口的防火墙
-      try {
-        await execFileAsync("iptables", ["-I", "INPUT", "-p", "tcp", "--dport", String(port), "-j", "ACCEPT"]);
-        await execFileAsync("iptables", ["-I", "INPUT", "-p", "udp", "--dport", String(port), "-j", "ACCEPT"]);
+      try { await setFirewallPort(port, true); }
+      catch (firewallError: any) { console.warn("[ssh] 防火墙端口开放失败:", firewallError.message); }
 
-        // 尝试保存iptables规则
-        try {
-          await saveIptablesRules();
-        } catch {
-          console.log("[ssh] 无法持久化iptables规则");
-        }
-      } catch (firewallError: any) {
-        console.warn("[ssh] 防火墙端口开放失败:", firewallError.message);
-      }
-      
       await msg.edit({ text: `🔄 防火墙已配置，正在重启SSH服务...`, parseMode: "html" });
       
       // 重启SSH服务使配置生效
@@ -1045,10 +1006,8 @@ ${keysContent}`;
 
   // 开关密码登录
   private async togglePasswordAuth(msg: Api.Message, mode: string): Promise<void> {
-    const enable = mode === "on" || mode === "enable" || mode === "yes";
-    const disable = mode === "off" || mode === "disable" || mode === "no";
-    
-    if (!enable && !disable) {
+    const enable = parseOnOff(mode);
+    if (enable === null) {
       await msg.edit({
         text: `❌ <b>无效的参数</b>\n\n使用: <code>${mainPrefix}ssh pwauth on/off</code>`,
         parseMode: "html"
@@ -1061,20 +1020,12 @@ ${keysContent}`;
 
     try {
       const authValue = enable ? "yes" : "no";
-      
-      // 使用通用函数修改SSH配置
-      const timestamp = await modifySSHConfig("PasswordAuthentication", authValue);
-      
-      // 同时设置相关安全选项
-      await modifySSHConfig("ChallengeResponseAuthentication", "no", false);
-      await modifySSHConfig("UsePAM", enable ? "yes" : "no", false);
-      
-      // 重启SSH服务使配置生效
-      const restartResult = await restartSSHService();
-      if (!restartResult.success) {
-        throw new Error("无法重启SSH服务");
-      }
-      
+      const timestamp = await applySSHConfigAndRestart([
+        ["PasswordAuthentication", authValue],
+        ["ChallengeResponseAuthentication", "no"],
+        ["UsePAM", enable ? "yes" : "no"],
+      ]);
+
       // 保存配置到插件数据库
       await ConfigManager.set(CONFIG_KEYS.PASSWORD_AUTH, authValue);
 
@@ -1089,10 +1040,8 @@ ${keysContent}`;
 
   // 开关密钥登录
   private async toggleKeyAuth(msg: Api.Message, mode: string): Promise<void> {
-    const enable = mode === "on" || mode === "enable" || mode === "yes";
-    const disable = mode === "off" || mode === "disable" || mode === "no";
-    
-    if (!enable && !disable) {
+    const enable = parseOnOff(mode);
+    if (enable === null) {
       await msg.edit({
         text: `❌ <b>无效的参数</b>\n\n使用: <code>${mainPrefix}ssh keyauth on/off</code>`,
         parseMode: "html"
@@ -1105,22 +1054,11 @@ ${keysContent}`;
 
     try {
       const authValue = enable ? "yes" : "no";
-      
-      // 使用通用函数修改SSH配置
-      const timestamp = await modifySSHConfig("PubkeyAuthentication", authValue);
-      
-      // 同时设置相关安全选项
-      if (enable) {
-        // 开启密钥登录时确保相关设置正确
-        await modifySSHConfig("AuthorizedKeysFile", "/root/.ssh/authorized_keys", false);
-      }
-      
-      // 重启SSH服务使配置生效
-      const restartResult = await restartSSHService();
-      if (!restartResult.success) {
-        throw new Error("无法重启SSH服务");
-      }
-      
+      const timestamp = await applySSHConfigAndRestart(
+        enable ? [["PubkeyAuthentication", authValue], ["AuthorizedKeysFile", AUTHORIZED_KEYS]]
+               : [["PubkeyAuthentication", authValue]],
+      );
+
       // 保存配置到插件数据库
       await ConfigManager.set(CONFIG_KEYS.PUBKEY_AUTH, authValue);
 
@@ -1140,11 +1078,11 @@ ${keysContent}`;
 
   // 开关Root登录
   private async toggleRootLogin(msg: Api.Message, mode: string): Promise<void> {
-    const enable = mode === "on" || mode === "enable" || mode === "yes";
-    const disable = mode === "off" || mode === "disable" || mode === "no";
+    const onOff = parseOnOff(mode);
+    const enable = onOff === true;
+    const disable = onOff === false;
     const keyOnly = mode === "keyonly" || mode === "key-only" || mode === "keys";
-    
-    if (!enable && !disable && !keyOnly) {
+    if (onOff === null && !keyOnly) {
       await msg.edit({
         text: `❌ <b>无效的参数</b>\n\n用法:\n• <code>${mainPrefix}ssh rootlogin on</code> - 允许所有root登录方式\n• <code>${mainPrefix}ssh rootlogin off</code> - 完全禁止root登录\n• <code>${mainPrefix}ssh rootlogin keyonly</code> - 仅允许密钥登录root`,
         parseMode: "html"
@@ -1197,14 +1135,7 @@ ${keysContent}`;
         }
       }
       
-      // 使用通用函数修改SSH配置
-      const timestamp = await modifySSHConfig("PermitRootLogin", authValue);
-      
-      // 重启SSH服务使配置生效
-      const restartResult = await restartSSHService();
-      if (!restartResult.success) {
-        throw new Error("无法重启SSH服务");
-      }
+      const timestamp = await applySSHConfigAndRestart([["PermitRootLogin", authValue]]);
       
       let statusText: string;
       let securityTip: string;
@@ -1226,57 +1157,6 @@ ${keysContent}`;
       });
     } catch (error: any) {
       throw new Error(`配置Root登录失败: ${error.message}`);
-    }
-  }
-
-  // 启用root账户直接登录
-  private async enableRootAccount(msg: Api.Message, args: string[]): Promise<void> {
-    const password = args.join(" ").trim();
-    
-    if (!password) {
-      await msg.edit({
-        text: `❌ <b>请提供root密码</b>\n\n示例: <code>${mainPrefix}ssh enableroot 新密码123</code>\n\n⚠️ <b>说明:</b> 此命令会启用root账户并设置密码，允许直接SSH登录root`,
-        parseMode: "html"
-      });
-      return;
-    }
-
-    if (!validatePassword(password)) {
-      await msg.edit({
-        text: "❌ <b>密码不符合要求</b>\n\n• 密码长度至少8位\n• 建议包含数字、字母、特殊字符",
-        parseMode: "html"
-      });
-      return;
-    }
-
-    await msg.edit({ text: "🔄 正在启用root账户直接登录...", parseMode: "html" });
-
-    try {
-      // 1. 解锁root账户
-      await execFileAsync("passwd", ["-u", "root"]);
-      
-      // 2. 设置root密码
-      await runWithInput("chpasswd", [], `root:${password}\n`);
-      
-      // 3. 确保SSH允许root登录
-      const currentConfig = await modifySSHConfig("PermitRootLogin", "yes");
-      
-      // 4. 确保密码登录开启
-      await modifySSHConfig("PasswordAuthentication", "yes", false);
-      
-      // 5. 重启SSH服务
-      const restartResult = await restartSSHService();
-      if (!restartResult.success) {
-        throw new Error("无法重启SSH服务");
-      }
-      
-      await msg.edit({
-        text: `✅ <b>Root账户已启用</b>\n\n🔑 Root密码: <code>${htmlEscape(password)}</code>\n🔓 账户状态: 已解锁\n🚪 SSH登录: 已允许\n📄 备份文件: /etc/ssh/sshd_config.backup.${currentConfig}\n\n✨ <b>现在可以直接用root登录SSH了！</b>\n\n⚠️ <b>安全提示:</b>\n• 建议设置复杂密码\n• 考虑配置SSH密钥登录\n• 可用 <code>${mainPrefix}ssh rootlogin keyonly</code> 提升安全性`,
-        parseMode: "html"
-      });
-      
-    } catch (error: any) {
-      throw new Error(`启用root账户失败: ${error.message}`);
     }
   }
 
@@ -1319,16 +1199,7 @@ ${keysContent}`;
     await msg.edit({ text: `🔄 正在开放端口 ${port}...`, parseMode: "html" });
 
     try {
-      // 使用iptables开放端口
-      await execFileAsync("iptables", ["-I", "INPUT", "-p", "tcp", "--dport", String(port), "-j", "ACCEPT"]);
-      await execFileAsync("iptables", ["-I", "INPUT", "-p", "udp", "--dport", String(port), "-j", "ACCEPT"]);
-
-      // 尝试保存iptables规则
-      try {
-        await saveIptablesRules();
-      } catch {
-        console.log("[sshkey] 无法持久化iptables规则");
-      }
+      await setFirewallPort(port, true);
 
       await msg.edit({
         text: `✅ <b>端口 ${port} 已开放</b>\n\n协议: TCP/UDP\n\n💡 提示: 规则已添加到iptables，重启后可能需要重新设置`,
@@ -1354,20 +1225,7 @@ ${keysContent}`;
     await msg.edit({ text: `🔄 正在关闭端口 ${port}...`, parseMode: "html" });
 
     try {
-      // 使用iptables关闭端口
-      for (const protocol of ["tcp", "udp"]) {
-        try {
-          await execFileAsync("iptables", ["-D", "INPUT", "-p", protocol, "--dport", String(port), "-j", "ACCEPT"]);
-        } catch { }
-        await execFileAsync("iptables", ["-A", "INPUT", "-p", protocol, "--dport", String(port), "-j", "DROP"]);
-      }
-
-      // 尝试保存iptables规则
-      try {
-        await saveIptablesRules();
-      } catch {
-        console.log("[sshkey] 无法持久化iptables规则");
-      }
+      await setFirewallPort(port, false);
 
       await msg.edit({
         text: `✅ <b>端口 ${port} 已关闭</b>\n\n协议: TCP/UDP\n\n💡 提示: 规则已添加到iptables，重启后可能需要重新设置`,
@@ -1427,10 +1285,6 @@ ${keysContent}`;
     try {
       // 获取插件配置
       const targetChat = await ConfigManager.get(CONFIG_KEYS.TARGET_CHAT);
-      const sshPort = await ConfigManager.get(CONFIG_KEYS.SSH_PORT);
-      const passwordAuth = await ConfigManager.get(CONFIG_KEYS.PASSWORD_AUTH);
-      const pubkeyAuth = await ConfigManager.get(CONFIG_KEYS.PUBKEY_AUTH);
-
       // 获取当前SSH服务状态
       const sshStatus = await isSshServiceActive() ? "✅ 运行中" : "❌ 未运行";
 
@@ -1441,7 +1295,7 @@ ${keysContent}`;
       let actualPort = "未知";
       
       try {
-        const configContent = fs.readFileSync("/etc/ssh/sshd_config", "utf8");
+        const configContent = fs.readFileSync(SSHD_CONFIG, "utf8");
         
         // 检查密码认证
         const passwordAuthMatch = configContent.match(/^\s*PasswordAuthentication\s+(yes|no)/mi);
@@ -1483,16 +1337,7 @@ ${keysContent}`;
         console.log("[ssh] 无法读取sshd_config:", error);
       }
 
-      // 检查authorized_keys文件
-      let keyCount = 0;
-      try {
-        const authorizedKeysPath = "/root/.ssh/authorized_keys";
-        keyCount = fs.existsSync(authorizedKeysPath)
-          ? fs.readFileSync(authorizedKeysPath, "utf8").split("\n").filter((line) => line.trim()).length
-          : 0;
-      } catch {
-        keyCount = 0;
-      }
+      const keyCount = readAuthorizedKeyLines().length;
 
       // 获取防火墙规则数量
       let iptablesInfo = "";
@@ -1534,6 +1379,7 @@ ${keysContent}`;
         zlib: { level: 9 } // 最高压缩级别
       });
 
+      output.on('error', reject);
       output.on('close', () => {
         console.log(`[ssh] 压缩包创建成功: ${archive.pointer()} bytes`);
         resolve();
@@ -1615,15 +1461,8 @@ ${keysContent}`;
             "description": "是否允许公钥认证"
       }
 ],
-    getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await openStore<any>(resolvePluginAssetFile({plugin:"ssh",fileName:"ssh_config.json",legacyDirs:["sshkey"],legacyFiles:[{dir:"sshkey",fileName:"sshkey_config.json"}]}), { ...DEFAULT_CONFIG });
-      return db.data as Record<string, unknown>;
-    },
-    setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await openStore<any>(resolvePluginAssetFile({plugin:"ssh",fileName:"ssh_config.json",legacyDirs:["sshkey"],legacyFiles:[{dir:"sshkey",fileName:"sshkey_config.json"}]}), { ...DEFAULT_CONFIG });
-      Object.assign(db.data, patch);
-      await db.write();
-    },
+    getValues: async (): Promise<Record<string, unknown>> => ConfigManager.getAll(),
+    setValues: async (patch: Record<string, unknown>): Promise<void> => { await ConfigManager.setMany(patch); },
   };
 }
 

@@ -5,7 +5,7 @@ import { getGlobalClient } from "@utils/runtimeManager";
 import * as fs from "fs/promises";
 import * as path from "path";
 import axios from "axios";
-import { openStore, type Store } from "@utils/lowdbStore";
+import { openStore } from "@utils/lowdbStore";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 
 import { exec, execFile } from "child_process";
