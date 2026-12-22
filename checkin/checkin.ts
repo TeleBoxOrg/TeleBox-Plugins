@@ -21,7 +21,7 @@ let globalTicker: NodeJS.Timeout | null = null;
 //     add 命令行内输入（不再回复）；事件驱动等待（不再轮询）
 // P3: 回调按钮类型鸭子判定；多前缀提示；description 动态；配置目录失败回退；
 //     runTime/runTimeEnd 载入校验
-// 另：内置 14 个签到目标作为首次运行默认值；reset targets 可恢复
+// 分发说明: 不内置任何签到目标,由用户通过 add 命令或面板自行配置
 
 interface SignTarget {
   id: string;
@@ -64,24 +64,6 @@ interface MessageWaiter {
   timer: NodeJS.Timeout;
 }
 
-/** 内置签到目标：首次运行（无配置文件）时作为默认值 */
-const BUILTIN_TARGETS: SignTarget[] = [
-  { id: "8104413787", name: "Youno", target: "@YounoEmbyAgain_bot", command: "/start", callbackData: "checkin", enabled: true },
-  { id: "8374792704", name: "Emos", target: "@emospg_bot", command: "/sign", enabled: true },
-  { id: "-1002988478882", name: "我身无拘", target: "@fromtheashe1307", command: "签到", enabled: true },
-  { id: "8321810754", name: "OkEmby", target: "@okemby_bot", command: "/start", callbackData: "checkin", enabled: true },
-  { id: "8515235215", name: "佬友记", target: "@laoyou_bot", command: "/start", callbackData: "ub_menu_checkin", enabled: true },
-  { id: "8690848356", name: "风月阁", target: "@fengyuegeBOt", command: "/start", callbackData: "checkin", enabled: false },
-  { id: "8101335296", name: "FWorks", target: "@fworksembybot", command: "/start", callbackData: "checkin", enabled: true },
-  { id: "8468306814", name: "NOXemby", target: "@lilisiebot", command: "/start", callbackData: "start_action:checkin", enabled: true },
-  { id: "8776625424", name: "帝服", target: "@diacg_emby_bot", command: "/start", callbackData: "checkin", enabled: true },
-  { id: "8759543249", name: "随时跑路", target: "@Es0000_bot", command: "/start", callbackData: "checkin", enabled: true },
-  { id: "8608311997", name: "ChaPanda", target: "@ChaPanda3_bot", command: "/start", callbackData: "checkin", enabled: true },
-  { id: "7482537609", name: "非越", target: "@GeeTV_Bot", command: "/checkin", enabled: true },
-  { id: "8715964365", name: "乐蛙", target: "@lewa_user_bot", command: "/start", buttonText: "每日签到", enabled: true },
-  { id: "8868821406", name: "纳泰云", target: "@vpsnatcloud_bot", command: "/checkin", enabled: true },
-];
-
 function cloneTargets(list: SignTarget[]): SignTarget[] {
   return list.map((t) => ({ ...t }));
 }
@@ -97,7 +79,8 @@ const DEFAULT_CONFIG: CheckInConfig = {
   aiToken: "",
   aiModel: "",
   lastRunDate: "",
-  targets: cloneTargets(BUILTIN_TARGETS),
+  // 分发项目: 不内置任何目标,由用户通过 add 命令或面板自行配置
+  targets: [],
 };
 
 const PREFIX = getPrefixes()[0] || ".";
@@ -529,7 +512,7 @@ function helpText(): string {
 
 <b>▎其他</b>
 <code>${c} reset</code> 重置今日
-<code>${c} reset targets</code> 恢复内置目标
+<code>${c} reset targets</code> 清空全部目标
 <code>${c} help</code> 本帮助
 
 <b>▎结果怎么看</b>
@@ -582,8 +565,8 @@ class ConfigManager {
 
     // 文件路径也要校验 targets（面板路径本来就有 validateTargets）
     if (raw.targets === undefined) {
-      // 老配置没有 targets 字段：补内置列表；显式空数组则尊重用户清空
-      conf.targets = cloneTargets(BUILTIN_TARGETS);
+      // 老配置没有 targets 字段：保持为空，由用户自行添加
+      conf.targets = [];
     } else {
       try {
         conf.targets = validateTargets(raw.targets);
@@ -817,8 +800,11 @@ class CheckInPlugin extends Plugin {
         return this.edit(msg, this.settingsText());
       case "reset": {
         if ((args[1] || "").toLowerCase() === "targets") {
-          this.cfg.save({ targets: cloneTargets(BUILTIN_TARGETS) });
-          return this.edit(msg, `✅ 已恢复内置 ${BUILTIN_TARGETS.length} 个签到目标`);
+          this.cfg.save({ targets: [] });
+          return this.edit(
+            msg,
+            `✅ 已清空全部签到目标\n用 <code>${PREFIX}checkin add</code> 重新添加，或到面板粘贴 JSON`,
+          );
         }
         this.cfg.save({ lastRunDate: "" });
         this.reschedule();
