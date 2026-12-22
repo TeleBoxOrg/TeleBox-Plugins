@@ -37,6 +37,7 @@ interface TelegraphItem {
 }
 
 interface DB {
+  version?: number;
   configs: Record<string, ProviderConfig>;
   currentChatTag: string;
   currentChatModel: string;
@@ -107,6 +108,9 @@ interface Middleware {
 
 const execFileAsync = promisify(execFile);
 
+// 生图/生视频长任务的请求级超时覆盖(毫秒),不受全局 timeout 配置限制
+const MEDIA_SYNC_TIMEOUT_MS = 300_000; // 同步生图请求
+
 type AuthMode = "bearer" | "query-key";
 
 type ProviderMode = "chat" | "search" | "image" | "video";
@@ -118,6 +122,11 @@ const PROVIDER_TYPES = [
   "doubao",
   "moonshot",
   "local-cliproxy",
+  "muse",
+  "fal",
+  "zhipu",
+  "replicate",
+  "kling",
 ] as const;
 
 type ProviderType = (typeof PROVIDER_TYPES)[number];
@@ -128,7 +137,14 @@ type ProviderStrategy =
   | "gemini-rest"
   | "doubao-rest"
   | "gemini-image-rest"
-  | "gemini-video-rest";
+  | "gemini-video-rest"
+  | "muse-rest"
+  | "muse-video-rest"
+  | "fal-rest"
+  | "zhipu-image-rest"
+  | "zhipu-video-rest"
+  | "replicate-rest"
+  | "kling-rest";
 
 type ModelMatchRule = {
   type: "prefix" | "exact" | "includes" | "regex";
@@ -335,6 +351,82 @@ const PROVIDER_PROFILES: Record<ProviderType, ProviderProfile> = {
       },
     },
   }),
+  muse: createProviderProfile("muse", {
+    authMode: "bearer",
+    modes: {
+      chat: { strategy: "openai-rest", baseUrlType: "openai" },
+      search: { strategy: "openai-rest", baseUrlType: "openai" },
+      image: {
+        strategy: "muse-rest",
+        baseUrlType: "openai",
+        supportsEdit: true,
+        imageDefaults: { responseFormat: "url" },
+      },
+      video: {
+        strategy: "muse-video-rest",
+        baseUrlType: "openai",
+      },
+    },
+  }),
+  fal: createProviderProfile("fal", {
+    authMode: "bearer",
+    modes: {
+      image: {
+        strategy: "fal-rest",
+        baseUrlType: "raw",
+        imageDefaults: { responseFormat: "url" },
+      },
+      video: {
+        strategy: "fal-rest",
+        baseUrlType: "raw",
+      },
+    },
+  }),
+  zhipu: createProviderProfile("zhipu", {
+    authMode: "bearer",
+    modes: {
+      image: {
+        strategy: "zhipu-image-rest",
+        baseUrlType: "origin",
+        endpoint: "api/paas/v4/images/generations",
+        imageDefaults: { responseFormat: "url" },
+      },
+      video: {
+        strategy: "zhipu-video-rest",
+        baseUrlType: "origin",
+        endpoint: "api/paas/v4/videos/generations",
+      },
+    },
+  }),
+  replicate: createProviderProfile("replicate", {
+    authMode: "bearer",
+    modes: {
+      image: {
+        strategy: "replicate-rest",
+        baseUrlType: "origin",
+        imageDefaults: { responseFormat: "url" },
+      },
+      video: {
+        strategy: "replicate-rest",
+        baseUrlType: "origin",
+      },
+    },
+  }),
+  kling: createProviderProfile("kling", {
+    authMode: "bearer",
+    modes: {
+      image: {
+        strategy: "kling-rest",
+        baseUrlType: "origin",
+        endpoint: "v1/images/generations",
+      },
+      video: {
+        strategy: "kling-rest",
+        baseUrlType: "origin",
+        endpoint: "v1/videos/image2video",
+      },
+    },
+  }),
 };
 
 const PROVIDER_HOST_TYPES: Record<string, ProviderType> = {
@@ -342,6 +434,11 @@ const PROVIDER_HOST_TYPES: Record<string, ProviderType> = {
   "ark.cn-beijing.volces.com": "doubao",
   "api.openai.com": "openai",
   "api.moonshot.cn": "moonshot",
+  "open.bigmodel.cn": "zhipu",
+  "fal.run": "fal",
+  "queue.fal.run": "fal",
+  "api.replicate.com": "replicate",
+  "api.klingai.com": "kling",
   ...mapHostsToProviderType(["127.0.0.1", "api.abjj.de"], "local-cliproxy"),
 };
 
@@ -920,6 +1017,28 @@ const resolveAIVideoData = async (
   return { data: Buffer.from(response.data), mimeType: contentType };
 };
 
+// 带鉴权头的媒体下载（muse 网关 MEDIA_AUTH_REQUIRED=true 时媒体地址需要 Bearer）
+const downloadMediaWithAuth = async (
+  url: string,
+  apiKey: string,
+  httpClient: HttpClient,
+  fallbackMime: string,
+  token?: AbortToken,
+): Promise<{ data: Buffer; mimeType: string }> => {
+  const response = await httpClient.request(
+    {
+      url,
+      method: "GET",
+      responseType: "arraybuffer",
+      headers: { Authorization: `Bearer ${apiKey}` },
+    },
+    token,
+  );
+  const contentType =
+    getHeaderContentType(response.headers) || fallbackMime;
+  return { data: Buffer.from(response.data), mimeType: contentType };
+};
+
 const videoHasAudioTrack = async (filePath: string): Promise<boolean> => {
   try {
     const { stdout } = await execFileAsync("ffprobe", [
@@ -1268,14 +1387,10 @@ class MessageUtils {
     if (text.length <= 4050) {
       token?.throwIfAborted();
 
-      const parts = text.split(/(?=A:\n)/);
-      if (parts.length === 2) {
-        const questionPart = parts[0];
-        const answerPart = parts[1];
-        const cleanAnswer = answerPart.replace(/^A:\n/, "");
-        const cleanQuestion = questionPart
-          .replace(/^Q:\n/, "")
-          .replace(/\n\n$/, "");
+      // 只按开头的 Q:/A: 边界拆分，避免正文中的 "A:\n" 被误切
+      const qaMatch = text.match(/^Q:\n([\s\S]*?)\n\nA:\n([\s\S]+)$/);
+      if (qaMatch) {
+        const [, cleanQuestion, cleanAnswer] = qaMatch;
         const questionBlock = `Q:\n${this.wrapHtmlWithCollapseIfNeeded(cleanQuestion, config.collapse)}\n`;
         const answerBlock = `A:\n${this.wrapHtmlWithCollapseIfNeeded(cleanAnswer, config.collapse)}`;
         const finalText = questionBlock + answerBlock + poweredByText;
@@ -1351,11 +1466,13 @@ class MessageUtils {
     prompt: string,
     replyToId?: number,
     token?: AbortToken,
-  ): Promise<void> {
+    options?: { poweredByTag?: string; operationHint?: string },
+  ): Promise<Api.Message | undefined> {
     const config = (await this.configManagerPromise).getConfig();
-    await this.sendMedia(msg, images, prompt, replyToId, token, {
+    return await this.sendMedia(msg, images, prompt, replyToId, token, {
       previewEnabled: config.imagePreview,
-      poweredByTag: config.currentImageTag,
+      poweredByTag: options?.poweredByTag ?? config.currentImageTag,
+      operationHint: options?.operationHint,
       collapse: config.collapse,
       directory: "ai_images",
       filePrefix: "ai",
@@ -1371,11 +1488,13 @@ class MessageUtils {
     prompt: string,
     replyToId?: number,
     token?: AbortToken,
-  ): Promise<void> {
+    options?: { poweredByTag?: string; operationHint?: string },
+  ): Promise<Api.Message | undefined> {
     const config = (await this.configManagerPromise).getConfig();
-    await this.sendMedia(msg, videos, prompt, replyToId, token, {
+    return await this.sendMedia(msg, videos, prompt, replyToId, token, {
       previewEnabled: config.videoPreview,
-      poweredByTag: config.currentVideoTag,
+      poweredByTag: options?.poweredByTag ?? config.currentVideoTag,
+      operationHint: options?.operationHint,
       collapse: config.collapse,
       directory: "ai_videos",
       filePrefix: "ai_video",
@@ -1397,6 +1516,7 @@ class MessageUtils {
     options: {
       previewEnabled: boolean;
       poweredByTag: string;
+      operationHint?: string;
       collapse: boolean;
       directory: string;
       filePrefix: string;
@@ -1408,8 +1528,8 @@ class MessageUtils {
       ) => Promise<{ data?: Buffer; mimeType: string } | null>;
       prepareForSend?: (rawPath: string, finalPath: string) => Promise<string>;
     },
-  ): Promise<void> {
-    if (!mediaItems.length) return;
+  ): Promise<Api.Message | undefined> {
+    if (!mediaItems.length) return undefined;
 
     const peerId = msg.chatId || msg.peerId;
     const promptText = htmlEscape(prompt);
@@ -1417,9 +1537,13 @@ class MessageUtils {
       ? `<blockquote expandable>${promptText}</blockquote>`
       : promptText;
     const poweredByText = `\n<i>🍀Powered by ${options.poweredByTag}</i>`;
-    const caption = promptBlock + poweredByText;
+    const operationHintText = options.operationHint
+      ? `\n<i>↩️ 回复本消息: ${options.operationHint}ai v 变体 | ${options.operationHint}ai r 重生成 | ${options.operationHint}ai m &lt;prompt&gt; 追加</i>`
+      : "";
+    const caption = promptBlock + poweredByText + operationHintText;
     const mediaDir = createDirectoryInAssets(options.directory);
     const timestamp = Date.now();
+    let lastSent: Api.Message | undefined;
 
     for (let i = 0; i < mediaItems.length; i++) {
       const item = mediaItems[i];
@@ -1447,10 +1571,13 @@ class MessageUtils {
 
         const topicRootId = getTopicRootId(msg);
         const replyTo = replyToId ?? topicRootId;
-        await msg.client.sendFile(peerId, {
+        // 操作提示只在最后一条媒体上,避免每张都刷屏
+        const itemCaption =
+          i === mediaItems.length - 1 ? caption : promptBlock + poweredByText;
+        lastSent = await msg.client.sendFile(peerId, {
           file: pathToSend,
           forceDocument: !options.previewEnabled,
-          caption,
+          caption: itemCaption,
           parseMode: "html",
           ...(replyTo ? { replyTo } : {}),
         });
@@ -1463,6 +1590,7 @@ class MessageUtils {
         }
       }
     }
+    return lastSent;
   }
 
   private async ensureTGToken(config: DB, token?: AbortToken): Promise<string> {
@@ -1542,6 +1670,7 @@ class ConfigManager {
 
   private getDefaultConfig(): DB {
     return {
+      version: 2,
       configs: {},
       currentChatTag: "",
       currentChatModel: "",
@@ -1584,16 +1713,46 @@ class ConfigManager {
     this.file = path.join(this.baseDir, "config.json");
     this.db = await openStore<DB>(this.file, this.getDefaultConfig());
 
+    // openStore 对同一路径每进程只 open 一次 (注册表复用)。
+    // 首次打开时 db.data 即文件内容 (不存在则 init);
+    // 不要调用 db.read() —— 它会丢弃未提交修改,插件热重载后
+    // 二次 init 会用文件内容覆盖内存中尚未落盘的配置。
     await this.writeQueue;
-    await this.db.read();
     this.currentConfig = { ...this.db.data };
     const before = JSON.stringify(this.currentConfig);
     this.ensureDefaults();
     const after = JSON.stringify(this.currentConfig);
     if (before !== after) {
-      this.db.data = { ...this.currentConfig };
+      this.syncDbFromConfig();
       await this.db.write();
       this.currentConfig = JSON.parse(JSON.stringify(this.db.data));
+    }
+  }
+
+  // 把内存配置合并进 lowdb 持有的 data 引用 (原地,不整体替换)。
+  // lowdb 8 的 patch log 依赖自身 data 引用做变更追踪,
+  // 整体赋值 (db.data = {...}) 会让追踪脱节,导致写入不落盘。
+  // 注意: JSON 序列化会静默丢弃 undefined,但原地赋值不会 ——
+  // 必须先清洗 undefined,否则 lowdb 写盘时报 "undefined is not JSON"。
+  private syncDbFromConfig(): void {
+    if (!this.db) return;
+    const target = this.db.data as any;
+    for (const [key, value] of Object.entries(this.currentConfig)) {
+      if (value === undefined) continue;
+      if (value && typeof value === "object") {
+        if (!target[key] || typeof target[key] !== "object") {
+          target[key] = {};
+        }
+        Object.assign(target[key], JSON.parse(JSON.stringify(value)));
+      } else {
+        target[key] = value;
+      }
+    }
+    // 删除内存中已不存在的顶层键
+    for (const key of Object.keys(target)) {
+      if (!(key in this.currentConfig)) {
+        delete target[key];
+      }
     }
   }
 
@@ -1614,7 +1773,7 @@ class ConfigManager {
       }
 
       if (this.db) {
-        this.db.data = { ...this.currentConfig };
+        this.syncDbFromConfig();
         await this.db.write();
       }
       await this.notifyListeners(this.currentConfig);
@@ -1640,11 +1799,22 @@ class ConfigManager {
   private ensureDefaults(): void {
     const cfg = this.currentConfig;
 
+    // v1 -> v2 迁移: 标记版本号。旧配置结构 (configs/tag/model) 本身兼容,
+    // 新增的 provider type (muse/fal/zhipu) 走 type 显式配置即可。
+    if (typeof cfg.version !== "number") cfg.version = 2;
+
     if (!cfg.configs || typeof cfg.configs !== "object") {
       cfg.configs = {};
     } else {
       for (const provider of Object.values(cfg.configs)) {
-        provider.type = normalizeProviderType(provider.type);
+        const normalized = normalizeProviderType(provider.type);
+        if (normalized) {
+          provider.type = normalized;
+        } else {
+          // 无效/未设置 type: 删除该键,而不是赋 undefined
+          // (undefined 在 lowdb JSON 序列化时报错)
+          delete provider.type;
+        }
         if (typeof provider.stream !== "boolean") provider.stream = false;
         if (typeof provider.responses !== "boolean") provider.responses = false;
       }
@@ -2354,6 +2524,88 @@ class FeatureRegistry {
   }
 }
 
+// ============ 回复式操作 ============
+// 生成结果消息 id -> 操作上下文,供 .ai v / .ai m / .ai r 回复使用
+interface MediaOperation {
+  kind: "image" | "video";
+  providerTag: string;
+  model: string;
+  prompt: string;
+  inputImages?: AIImage[];
+  createdAt: number;
+}
+
+class OperationStore {
+  private static MAX = 50;
+  private static TTL_MS = 6 * 60 * 60 * 1000; // 6 小时
+  private store = new Map<string, MediaOperation>();
+
+  set(messageId: number, op: MediaOperation): void {
+    if (this.store.size >= OperationStore.MAX) {
+      const oldest = this.store.keys().next().value;
+      if (oldest !== undefined) this.store.delete(oldest);
+    }
+    this.store.set(String(messageId), op);
+  }
+
+  get(messageId: number): MediaOperation | null {
+    const key = String(messageId);
+    const op = this.store.get(key);
+    if (!op) return null;
+    if (Date.now() - op.createdAt > OperationStore.TTL_MS) {
+      this.store.delete(key);
+      return null;
+    }
+    return op;
+  }
+}
+
+// ============ 生图参数旗标解析 ============
+// .ai image [--n 4] [--ar 16:9] [--s 2k | --size 2048x2048] [--q hd] prompt...
+// 简写: .ai image 4 prompt... (数字开头 = 张数)
+interface ParsedImageArgs {
+  count: number;
+  aspectRatio?: string;
+  size?: string;
+  quality?: string;
+  prompt: string;
+}
+
+const parseImageFlags = (args: string[]): ParsedImageArgs => {
+  const out: ParsedImageArgs = { count: 1, prompt: "" };
+  const rest: string[] = [];
+
+  // 数字开头简写: 第一个参数是纯数字且无旗标前缀
+  if (args.length > 0 && /^\d+$/.test(args[0])) {
+    out.count = Math.min(parseInt(args[0]), 10);
+    args = args.slice(1);
+  }
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const next = args[i + 1];
+    if (a === "--n" || a === "-n") {
+      const v = parseInt(next || "");
+      if (!isNaN(v) && v >= 1) out.count = Math.min(v, 10);
+      i++;
+    } else if (a === "--ar" || a === "-ar") {
+      if (next && /^\d{1,2}:\d{1,2}$/.test(next)) out.aspectRatio = next;
+      i++;
+    } else if (a === "--s" || a === "-s" || a === "--size") {
+      if (next) out.size = next;
+      i++;
+    } else if (a === "--q" || a === "-q" || a === "--quality") {
+      if (next) out.quality = next;
+      i++;
+    } else {
+      rest.push(a);
+    }
+  }
+
+  out.prompt = rest.join(" ").trim();
+  return out;
+};
+
 class MiddlewarePipeline {
   private middlewares: Middleware[] = [];
 
@@ -2397,7 +2649,12 @@ class TimeoutMiddleware implements Middleware {
     token?: AbortToken,
   ): Promise<any> {
     const config = (await this.configManagerPromise).getConfig();
-    const timeoutMs = config.timeout * 1000;
+    // 请求级覆盖: 生图/生视频等长任务用 __timeoutMs,不受全局 timeout 限制
+    const overrideMs = (input as any)?.__timeoutMs;
+    const timeoutMs =
+      typeof overrideMs === "number" && overrideMs > 0
+        ? overrideMs
+        : config.timeout * 1000;
 
     const timeoutController = new AbortController();
     const timeoutId = setTimeout(
@@ -2500,8 +2757,10 @@ class HttpClient {
     return await this.middlewarePipeline.execute(
       requestConfig,
       async (config: AxiosRequestConfig, pipelineToken?: AbortToken) => {
+        // __timeoutMs 只用于超时中间件,不发给服务端
+        const { __timeoutMs, ...rest } = config as any;
         const finalConfig: AxiosRequestConfig = {
-          ...config,
+          ...rest,
           signal: pipelineToken?.signal ?? config.signal,
         };
         return await this.axiosInstance(finalConfig);
@@ -2723,6 +2982,113 @@ class AIService implements ConfigChangeListener {
             ctx.images,
             ctx.imageMode,
             ctx.config.videoAudio,
+            ctx.config.videoDuration,
+            ctx.modeConfig,
+            ctx.token,
+          ),
+      },
+      "muse-rest": {
+        image: async (ctx) =>
+          this.generateImageWithMuse(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.image,
+            ctx.modeConfig,
+            ctx.token,
+          ),
+      },
+      "muse-video-rest": {
+        video: async (ctx) =>
+          this.generateVideoWithMuse(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.images,
+            ctx.config.videoDuration,
+            ctx.modeConfig,
+            ctx.token,
+          ),
+      },
+      "fal-rest": {
+        image: async (ctx) =>
+          this.generateWithFal(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.image,
+            ctx.modeConfig,
+            ctx.token,
+          ).then((result) => result.images),
+        video: async (ctx) =>
+          this.generateWithFal(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            undefined,
+            ctx.modeConfig,
+            ctx.token,
+            ctx.images,
+          ).then((result) => result.videos),
+      },
+      "zhipu-image-rest": {
+        image: async (ctx) =>
+          this.generateImageWithZhipu(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.modeConfig,
+            ctx.token,
+          ),
+      },
+      "zhipu-video-rest": {
+        video: async (ctx) =>
+          this.generateVideoWithZhipu(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.images,
+            ctx.config.videoDuration,
+            ctx.modeConfig,
+            ctx.token,
+          ),
+      },
+      "replicate-rest": {
+        image: async (ctx) =>
+          this.generateWithReplicate(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.image,
+            ctx.modeConfig,
+            ctx.token,
+          ).then((result) => result.images),
+        video: async (ctx) =>
+          this.generateWithReplicate(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            undefined,
+            ctx.modeConfig,
+            ctx.token,
+            ctx.images,
+          ).then((result) => result.videos),
+      },
+      "kling-rest": {
+        image: async (ctx) =>
+          this.generateImageWithKling(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.modeConfig,
+            ctx.token,
+          ),
+        video: async (ctx) =>
+          this.generateVideoWithKling(
+            ctx.providerConfig,
+            ctx.model,
+            ctx.prompt,
+            ctx.images,
             ctx.config.videoDuration,
             ctx.modeConfig,
             ctx.token,
@@ -3091,10 +3457,10 @@ class AIService implements ConfigChangeListener {
             chunks.push(Buffer.from(`--${boundary}\r\n`));
             chunks.push(
               Buffer.from(
-                `Content-Disposition: form-data; name="${key}"\r\n\r\n`,
+                `Content-Disposition: form-data; name="${String(key).replace(/\r\n/g, " ")}"\r\n\r\n`,
               ),
             );
-            chunks.push(Buffer.from(`${value}\r\n`));
+            chunks.push(Buffer.from(`${String(value).replace(/\r\n/g, " ")}\r\n`));
           }
         }
 
@@ -3607,6 +3973,846 @@ class AIService implements ConfigChangeListener {
     return [{ url: videoUrl, mimeType: "video/mp4" }];
   }
 
+  // muse2api 网关: /v1/images/generations (文生图) / /v1/images/edits (图生图, JSON body)
+  private async generateImageWithMuse(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    image: AIImage | undefined,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+  ): Promise<AIImage[]> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+
+    // muse2api 生成耗时经常超过同步 HTTP 等待上限,统一走异步任务接口:
+    // POST /v1/images/tasks -> 轮询 GET /v1/images/tasks/{id}
+    const data: Record<string, any> = { model, prompt };
+
+    if (image?.data) {
+      data.images = [
+        `data:${image.mimeType};base64,${image.data.toString("base64")}`,
+      ];
+    }
+    if (modeConfig.imageDefaults?.responseFormat) {
+      data.response_format = modeConfig.imageDefaults.responseFormat;
+    }
+
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      resolveEndpointUrl(baseUrl, "images/tasks"),
+      { "Content-Type": "application/json" },
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    const taskId = response.data?.id || response.data?.task_id;
+    if (!taskId) {
+      // 网关不支持异步任务接口时回退同步响应
+      const directImages = parseOpenAIStyleImageResponse(response.data);
+      if (directImages.length > 0) return this.resolveMuseImages(directImages, providerConfig, token);
+      throw new Error("图片生成任务创建失败");
+    }
+
+    const images = await pollTask<AIImage[]>(
+      async (abortToken) => {
+        const pollAuth = applyAuthConfig(
+          authMode,
+          providerConfig,
+          resolveEndpointUrl(baseUrl, `images/tasks/${taskId}`),
+          {},
+        );
+        const pollResponse = await this.httpClient.request(
+          {
+            url: pollAuth.url,
+            method: "GET",
+            headers: pollAuth.headers,
+          },
+          abortToken,
+        );
+        return pollResponse.data;
+      },
+      (pollData): TaskPollResult<AIImage[]> => {
+        const status = pollData?.status;
+        if (status === "failed") {
+          return {
+            status: "failed",
+            errorMessage: pollData?.error || "图片生成失败",
+          };
+        }
+        if (status === "completed") {
+          // completed 任务的视图含 image_response 格式的 data 字段
+          const parsed = parseOpenAIStyleImageResponse(pollData);
+          if (parsed.length === 0) {
+            return { status: "failed", errorMessage: "任务成功但未返回图片" };
+          }
+          return { status: "succeeded", result: parsed };
+        }
+        return { status: "pending" };
+      },
+      { maxAttempts: 300, intervalMs: 3000 },
+      token,
+    );
+
+    return this.resolveMuseImages(images, providerConfig, token);
+  }
+
+  // muse 网关的媒体地址可能需要 Bearer 鉴权,下载后转本地数据
+  private async resolveMuseImages(
+    images: AIImage[],
+    providerConfig: ProviderConfig,
+    token?: AbortToken,
+  ): Promise<AIImage[]> {
+    const resolved: AIImage[] = [];
+    for (const img of images) {
+      if (img.data) {
+        resolved.push(img);
+        continue;
+      }
+      if (img.url) {
+        try {
+          const downloaded = await downloadMediaWithAuth(
+            img.url,
+            providerConfig.key,
+            this.httpClient,
+            img.mimeType || "image/png",
+            token,
+          );
+          resolved.push({ data: downloaded.data, mimeType: downloaded.mimeType });
+        } catch {
+          // 带鉴权下载失败则保留 URL,交给通用下载器兜底
+          resolved.push(img);
+        }
+      }
+    }
+    return resolved;
+  }
+
+  // muse2api 网关: POST /v1/videos -> 轮询 GET /v1/videos/{id}
+  private async generateVideoWithMuse(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    images: AIContentPart[],
+    videoDuration: number,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+  ): Promise<AIVideo[]> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+
+    const refs = images
+      .filter(
+        (part) =>
+          part.type === "image_url" &&
+          !!parseDataUrl(part.image_url.url),
+      )
+      .map((part) => (part as any).image_url.url);
+
+    const data: Record<string, any> = {
+      model,
+      prompt,
+      duration: videoDuration,
+    };
+    if (refs.length > 0) data.images = refs;
+
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      resolveEndpointUrl(baseUrl, "videos"),
+      { "Content-Type": "application/json" },
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    const taskId = response.data?.id || response.data?.task_id;
+    if (!taskId) throw new Error("视频生成任务创建失败");
+
+    const videoUrl = await pollTask<string>(
+      async (abortToken) => {
+        const pollAuth = applyAuthConfig(
+          authMode,
+          providerConfig,
+          resolveEndpointUrl(baseUrl, `videos/${taskId}`),
+          {},
+        );
+        const pollResponse = await this.httpClient.request(
+          {
+            url: pollAuth.url,
+            method: "GET",
+            headers: pollAuth.headers,
+          },
+          abortToken,
+        );
+        return pollResponse.data;
+      },
+      (pollData): TaskPollResult<string> => {
+        const status = pollData?.status;
+        if (status === "failed") {
+          return {
+            status: "failed",
+            errorMessage: pollData?.error || "视频生成失败",
+          };
+        }
+        const url = pollData?.url || pollData?.video?.url;
+        if (status === "completed" && url) {
+          return { status: "succeeded", result: url };
+        }
+        return { status: "pending" };
+      },
+      { maxAttempts: 300, intervalMs: 2000 },
+      token,
+    );
+
+    // 媒体地址可能需要 Bearer,优先带鉴权下载
+    try {
+      const downloaded = await downloadMediaWithAuth(
+        videoUrl,
+        providerConfig.key,
+        this.httpClient,
+        "video/mp4",
+        token,
+      );
+      return [{ data: downloaded.data, mimeType: downloaded.mimeType }];
+    } catch {
+      return [{ url: videoUrl, mimeType: "video/mp4" }];
+    }
+  }
+
+  // fal.ai: https://fal.run/{model-id} 同步,或 queue.fal.run 提交后轮询 status
+  private async generateWithFal(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    image: AIImage | undefined,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+    videoImages?: AIContentPart[],
+  ): Promise<{ images: AIImage[]; videos: AIVideo[] }> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+
+    const modelPath = model.replace(/^\/+|\/+$/g, "");
+    const isQueue = baseUrl.includes("queue.fal.run");
+
+    // fal 请求体:model id 的最后一段是 endpoint 名,输入字段因模型而异,通用用 prompt/input
+    const data: Record<string, any> = { prompt };
+    if (image?.data) {
+      data.image_url = `data:${image.mimeType};base64,${image.data.toString("base64")}`;
+    }
+    const videoRefs = (videoImages || [])
+      .filter(
+        (part) => part.type === "image_url" && !!parseDataUrl(part.image_url.url),
+      )
+      .map((part) => (part as any).image_url.url);
+    if (videoRefs.length === 1) data.image_url = videoRefs[0];
+    else if (videoRefs.length > 1) data.image_urls = videoRefs;
+    if (modeConfig.imageDefaults?.extraParams) {
+      Object.assign(data, modeConfig.imageDefaults.extraParams);
+    }
+
+    const submitUrl = resolveEndpointUrl(baseUrl, modelPath);
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      submitUrl,
+      { "Content-Type": "application/json" },
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    let result = response.data;
+
+    // queue 模式: 返回 {status:"IN_QUEUE", status_url / response_url}
+    const statusUrl = result?.status_url;
+    const responseUrl = result?.response_url;
+    if (isQueue && statusUrl && responseUrl) {
+      result = await pollTask<any>(
+        async (abortToken) => {
+          const pollAuth = applyAuthConfig(authMode, providerConfig, statusUrl, {});
+          const pollResponse = await this.httpClient.request(
+            { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
+            abortToken,
+          );
+          return pollResponse.data;
+        },
+        (pollData): TaskPollResult<any> => {
+          const status = pollData?.status;
+          if (status === "COMPLETED") {
+            return { status: "succeeded", result: true };
+          }
+          if (status === "FAILED" || status === "ERROR") {
+            return {
+              status: "failed",
+              errorMessage: pollData?.error || "fal 任务失败",
+            };
+          }
+          return { status: "pending" };
+        },
+        { maxAttempts: 300, intervalMs: 2000 },
+        token,
+      );
+      const finalAuth = applyAuthConfig(authMode, providerConfig, responseUrl, {});
+      const finalResponse = await this.httpClient.request(
+        { url: finalAuth.url, method: "GET", headers: finalAuth.headers },
+        token,
+      );
+      result = finalResponse.data;
+    }
+
+    const images: AIImage[] = [];
+    const videos: AIVideo[] = [];
+
+    const collect = (node: any) => {
+      if (!node) return;
+      if (Array.isArray(node)) {
+        for (const item of node) collect(item);
+        return;
+      }
+      if (typeof node !== "object") return;
+      // fal 输出: {images: [{url}], video: {url}} 或 {image: {url}}
+      if (typeof node.url === "string" && isHttpUrl(node.url)) {
+        const mime = (node.content_type as string) || "";
+        if (
+          mime.startsWith("video/") ||
+          /\.(mp4|webm)(\?|$)/i.test(node.url)
+        ) {
+          videos.push({ url: node.url, mimeType: mime || "video/mp4" });
+        } else {
+          images.push({
+            url: node.url,
+            mimeType: mime || "image/png",
+          });
+        }
+      }
+      if (typeof node.b64_json === "string") {
+        images.push({
+          data: Buffer.from(node.b64_json, "base64"),
+          mimeType: "image/png",
+        });
+      }
+    };
+
+    collect(result?.images);
+    collect(result?.video);
+    collect(result?.image);
+    collect(result?.videos);
+
+    return { images, videos };
+  }
+
+  // 智谱 CogView-4: POST api/paas/v4/images/generations (类 openai)
+  private async generateImageWithZhipu(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+  ): Promise<AIImage[]> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const endpoint = modeConfig.endpoint || "api/paas/v4/images/generations";
+
+    const data: Record<string, any> = { model, prompt };
+    if (modeConfig.imageDefaults?.size) data.size = modeConfig.imageDefaults.size;
+
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      resolveEndpointUrl(baseUrl, endpoint),
+      { "Content-Type": "application/json" },
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    // 智谱返回 {data:[{url}]} 类 openai;CogView 部分模型返回 b64_json
+    const images = parseOpenAIStyleImageResponse(response.data);
+    if (images.length === 0) throw new Error("图片生成失败");
+    return images;
+  }
+
+  // 智谱 CogVideoX: POST api/paas/v4/videos/generations -> 轮询 GET .../videos/generations/{id}
+  private async generateVideoWithZhipu(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    images: AIContentPart[],
+    videoDuration: number,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+  ): Promise<AIVideo[]> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const endpoint = modeConfig.endpoint || "api/paas/v4/videos/generations";
+
+    const ref = await resolveImagePart(images, this.httpClient, token);
+    const data: Record<string, any> = { model, prompt, duration: videoDuration };
+    if (ref?.data) {
+      // CogVideoX 图生视频字段为 image_url (data URI)
+      data.image_url = `data:${ref.mimeType};base64,${ref.data.toString("base64")}`;
+    }
+    if (modeConfig.videoDefaults?.extraParams) {
+      Object.assign(data, modeConfig.videoDefaults.extraParams);
+    }
+
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      resolveEndpointUrl(baseUrl, endpoint),
+      { "Content-Type": "application/json" },
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    const taskId = response.data?.id;
+    if (!taskId) throw new Error("视频生成任务创建失败");
+
+    const videoUrl = await pollTask<string>(
+      async (abortToken) => {
+        const pollAuth = applyAuthConfig(
+          authMode,
+          providerConfig,
+          resolveEndpointUrl(baseUrl, `api/paas/v4/videos/generations/${taskId}`),
+          {},
+        );
+        const pollResponse = await this.httpClient.request(
+          { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
+          abortToken,
+        );
+        return pollResponse.data;
+      },
+      (pollData): TaskPollResult<string> => {
+        const status = pollData?.task_status;
+        if (status === "FAIL") {
+          return { status: "failed", errorMessage: pollData?.error || "视频生成失败" };
+        }
+        if (status === "SUCCESS") {
+          const url = pollData?.video_result?.[0]?.url;
+          if (url) return { status: "succeeded", result: url };
+          return { status: "failed", errorMessage: "任务成功但未返回视频地址" };
+        }
+        return { status: "pending" };
+      },
+      { maxAttempts: 300, intervalMs: 2000 },
+      token,
+    );
+
+    return [{ url: videoUrl, mimeType: "video/mp4" }];
+  }
+
+  // Replicate: POST https://api.replicate.com/v1/models/{owner}/{name}/predictions -> 轮询
+  // 返回 {id, status: starting|processing|succeeded|failed|canceled, output}
+  // output 因模型而异: 字符串 / 字符串数组 / {video: url} 等
+  private async generateWithReplicate(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    image: AIImage | undefined,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+    videoImages?: AIContentPart[],
+  ): Promise<{ images: AIImage[]; videos: AIVideo[] }> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+
+    // model 形如 owner/name 或带版本: owner/name:version
+    // 带 version 时走通用 v1/predictions 端点 (body.version),否则走 models 端点
+    const [modelPath, version] = model.split(":");
+    const endpoint = version
+      ? "v1/predictions"
+      : modeConfig.endpoint || `v1/models/${modelPath}/predictions`;
+    const data: Record<string, any> = version
+      ? { version, input: { prompt } }
+      : { input: { prompt } };
+
+    const inputImage =
+      image?.data
+        ? `data:${image.mimeType};base64,${image.data.toString("base64")}`
+        : await (async () => {
+          const refs = (videoImages || []).filter(
+            (part) =>
+              part.type === "image_url" && !!parseDataUrl(part.image_url.url),
+          );
+          if (refs.length === 0) return undefined;
+          const resolved = await resolveImagePart(
+            refs,
+            this.httpClient,
+            token,
+          );
+          if (!resolved?.data) return undefined;
+          return `data:${resolved.mimeType};base64,${resolved.data.toString("base64")}`;
+        })();
+
+    // 常见输入字段兼容: image / image_url / start_image
+    if (inputImage) {
+      data.input.image = inputImage;
+    }
+    if (modeConfig.imageDefaults?.extraParams) {
+      Object.assign(data.input, modeConfig.imageDefaults.extraParams);
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Prefer: "wait", // Replicate 支持同步等待最多 60s,失败则轮询
+    };
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      resolveEndpointUrl(baseUrl, endpoint),
+      headers,
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    let prediction = response.data;
+
+    // Prefer: wait 未生效时返回 starting/processing -> 轮询
+    if (
+      prediction?.id &&
+      prediction?.status &&
+      prediction.status !== "succeeded" &&
+      prediction.status !== "failed" &&
+      prediction.status !== "canceled"
+    ) {
+      prediction = await pollTask<any>(
+        async (abortToken) => {
+          const pollAuth = applyAuthConfig(
+            authMode,
+            providerConfig,
+            resolveEndpointUrl(baseUrl, `v1/predictions/${prediction.id}`),
+            {},
+          );
+          const pollResponse = await this.httpClient.request(
+            { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
+            abortToken,
+          );
+          return pollResponse.data;
+        },
+        (pollData): TaskPollResult<any> => {
+          const status = pollData?.status;
+          if (status === "succeeded") {
+            return { status: "succeeded", result: pollData };
+          }
+          if (status === "failed" || status === "canceled") {
+            return {
+              status: "failed",
+              errorMessage: pollData?.error || "Replicate 任务失败",
+            };
+          }
+          return { status: "pending" };
+        },
+        { maxAttempts: 300, intervalMs: 2000 },
+        token,
+      );
+    }
+
+    if (prediction?.status === "failed" || prediction?.status === "canceled") {
+      throw new Error(prediction?.error || "Replicate 任务失败");
+    }
+
+    const images: AIImage[] = [];
+    const videos: AIVideo[] = [];
+
+    const collect = (node: any) => {
+      if (!node) return;
+      if (Array.isArray(node)) {
+        for (const item of node) collect(item);
+        return;
+      }
+      if (typeof node === "string") {
+        const url = node;
+        if (/\.(mp4|webm)(\?|$)/i.test(url) || url.includes("replicate.delivery")) {
+          // replicate.delivery 输出无法从 URL 判断类型,按扩展名/由调用侧再判断
+          if (/\.(mp4|webm)(\?|$)/i.test(url)) {
+            videos.push({ url, mimeType: "video/mp4" });
+          } else {
+            images.push({ url, mimeType: "image/png" });
+          }
+        } else {
+          images.push({ url, mimeType: "image/png" });
+        }
+        return;
+      }
+      if (typeof node !== "object") return;
+      if (typeof node.url === "string") collect(node.url);
+      else if (typeof node.video === "string") collect(node.video);
+      else if (typeof node.b64_json === "string") {
+        images.push({
+          data: Buffer.from(node.b64_json, "base64"),
+          mimeType: "image/png",
+        });
+      }
+    };
+
+    collect(prediction?.output);
+
+    return { images, videos };
+  }
+
+  // 可灵 (Kling AI): API 为 JWT 鉴权,但网关常直接给 AK;支持 Bearer token
+  // 图生图: POST v1/images/generations -> task_id -> 轮询 v1/images/generations/{id}
+  private async generateImageWithKling(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+  ): Promise<AIImage[]> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const endpoint = modeConfig.endpoint || "v1/images/generations";
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+
+    const data: Record<string, any> = {
+      model_name: model,
+      prompt,
+    };
+    if (modeConfig.imageDefaults?.extraParams) {
+      Object.assign(data, modeConfig.imageDefaults.extraParams);
+    }
+
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      resolveEndpointUrl(baseUrl, endpoint),
+      { "Content-Type": "application/json" },
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    const taskData = response.data?.data || response.data;
+    const taskId = taskData?.task_id || taskData?.id;
+    if (!taskId) throw new Error("图片生成任务创建失败");
+
+    const result = await pollTask<any>(
+      async (abortToken) => {
+        const pollAuth = applyAuthConfig(
+          authMode,
+          providerConfig,
+          resolveEndpointUrl(baseUrl, `v1/images/generations/${taskId}`),
+          {},
+        );
+        const pollResponse = await this.httpClient.request(
+          { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
+          abortToken,
+        );
+        return pollResponse.data;
+      },
+      (pollData): TaskPollResult<any> => {
+        const body = pollData?.data || pollData;
+        const status = body?.task_status;
+        if (status === "failed") {
+          return {
+            status: "failed",
+            errorMessage: body?.task_status_msg || "图片生成失败",
+          };
+        }
+        if (status === "succeed") {
+          const images: AIImage[] = [];
+          for (const item of body?.task_result?.images || []) {
+            if (item?.url) {
+              images.push({ url: item.url, mimeType: "image/jpeg" });
+            }
+          }
+          if (images.length === 0) {
+            return { status: "failed", errorMessage: "任务成功但未返回图片" };
+          }
+          return { status: "succeeded", result: images };
+        }
+        return { status: "pending" };
+      },
+      { maxAttempts: 300, intervalMs: 2000 },
+      token,
+    );
+
+    return result;
+  }
+
+  // 可灵图生视频: POST v1/videos/image2video -> task_id -> 轮询
+  private async generateVideoWithKling(
+    providerConfig: ProviderConfig,
+    model: string,
+    prompt: string,
+    images: AIContentPart[],
+    videoDuration: number,
+    modeConfig: ProviderModeConfig,
+    token?: AbortToken,
+  ): Promise<AIVideo[]> {
+    const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
+    const endpoint = modeConfig.endpoint || "v1/videos/image2video";
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+
+    const ref = await resolveImagePart(images, this.httpClient, token);
+    if (!ref?.data) {
+      throw new UserError(
+        "可灵视频生成需要一张参考图 (回复图片或发送图片后调用)",
+      );
+    }
+
+    const data: Record<string, any> = {
+      model_name: model,
+      prompt,
+      duration: String(videoDuration),
+      image: `data:${ref.mimeType};base64,${ref.data.toString("base64")}`,
+    };
+    if (modeConfig.videoDefaults?.extraParams) {
+      Object.assign(data, modeConfig.videoDefaults.extraParams);
+    }
+
+    const authConfig = applyAuthConfig(
+      authMode,
+      providerConfig,
+      resolveEndpointUrl(baseUrl, endpoint),
+      { "Content-Type": "application/json" },
+    );
+
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data,
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+
+    const taskData = response.data?.data || response.data;
+    const taskId = taskData?.task_id || taskData?.id;
+    if (!taskId) throw new Error("视频生成任务创建失败");
+
+    const videoUrl = await pollTask<string>(
+      async (abortToken) => {
+        const pollAuth = applyAuthConfig(
+          authMode,
+          providerConfig,
+          resolveEndpointUrl(baseUrl, `v1/videos/image2video/${taskId}`),
+          {},
+        );
+        const pollResponse = await this.httpClient.request(
+          { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
+          abortToken,
+        );
+        return pollResponse.data;
+      },
+      (pollData): TaskPollResult<string> => {
+        const body = pollData?.data || pollData;
+        const status = body?.task_status;
+        if (status === "failed") {
+          return {
+            status: "failed",
+            errorMessage: body?.task_status_msg || "视频生成失败",
+          };
+        }
+        if (status === "succeed") {
+          const url = body?.task_result?.videos?.[0]?.url;
+          if (url) return { status: "succeeded", result: url };
+          return { status: "failed", errorMessage: "任务成功但未返回视频地址" };
+        }
+        return { status: "pending" };
+      },
+      { maxAttempts: 300, intervalMs: 2000 },
+      token,
+    );
+
+    return [{ url: videoUrl, mimeType: "video/mp4" }];
+  }
+
   createAbortToken(): AbortToken {
     const token = createAbortToken();
     this.activeTokens.add(token);
@@ -3680,27 +4886,47 @@ class AIService implements ConfigChangeListener {
     });
   }
 
-  async generateImage(prompt: string, token?: AbortToken): Promise<AIImage[]> {
+  async generateImage(
+    prompt: string,
+    token?: AbortToken,
+    options?: {
+      count?: number;
+      aspectRatio?: string;
+      size?: string;
+      quality?: string;
+    },
+  ): Promise<{ images: AIImage[]; providerTag: string; model: string }> {
     const { providerConfig, model, config } =
       await this.getCurrentProviderConfig("image");
     const { modeConfig } = this.resolveMode(providerConfig, "image", model);
     const handler = this.strategyHandlers[modeConfig.strategy]?.image;
     if (!handler) throw new UserError("当前提供商不支持图片生成");
-    return await handler({
-      providerConfig,
-      model,
-      config,
-      modeConfig,
-      prompt,
-      token,
-    });
+
+    const count = Math.max(1, options?.count ?? 1);
+    const allImages: AIImage[] = [];
+
+    // 多张请求: 适配器单次只产一张时循环补齐
+    for (let i = 0; i < count; i++) {
+      token?.throwIfAborted();
+      const images = await handler({
+        providerConfig,
+        model,
+        config,
+        modeConfig,
+        prompt,
+        token,
+      });
+      allImages.push(...images);
+    }
+
+    return { images: allImages, providerTag: config.currentImageTag, model };
   }
 
   async editImage(
     prompt: string,
     image: AIImage,
     token?: AbortToken,
-  ): Promise<AIImage[]> {
+  ): Promise<{ images: AIImage[]; providerTag: string; model: string }> {
     const { providerConfig, model, config } =
       await this.getCurrentProviderConfig("image");
     const { modeConfig } = this.resolveMode(providerConfig, "image", model);
@@ -3715,7 +4941,7 @@ class AIService implements ConfigChangeListener {
 
     const handler = this.strategyHandlers[modeConfig.strategy]?.image;
     if (!handler) throw new UserError("当前提供商不支持图片编辑");
-    return await handler({
+    const images = await handler({
       providerConfig,
       model,
       config,
@@ -3724,6 +4950,7 @@ class AIService implements ConfigChangeListener {
       image,
       token,
     });
+    return { images, providerTag: config.currentImageTag, model };
   }
 
   async generateVideo(
@@ -3731,13 +4958,13 @@ class AIService implements ConfigChangeListener {
     images: AIContentPart[],
     imageMode: VideoImageMode = "auto",
     token?: AbortToken,
-  ): Promise<AIVideo[]> {
+  ): Promise<{ videos: AIVideo[]; providerTag: string; model: string }> {
     const { providerConfig, model, config } =
       await this.getCurrentProviderConfig("video");
     const { modeConfig } = this.resolveMode(providerConfig, "video", model);
     const handler = this.strategyHandlers[modeConfig.strategy]?.video;
     if (!handler) throw new UserError("当前提供商不支持视频生成");
-    return await handler({
+    const videos = await handler({
       providerConfig,
       model,
       config,
@@ -3747,6 +4974,7 @@ class AIService implements ConfigChangeListener {
       imageMode,
       token,
     });
+    return { videos, providerTag: config.currentVideoTag, model };
   }
 }
 
@@ -3917,7 +5145,7 @@ class ConfigFeature extends BaseFeatureHandler {
         `🏷️ 标签: <code>${tag}</code>\n` +
         `🔗 地址: <code>${url}</code>\n` +
         `🧩 Type: <code>${formatProviderTypeLabel({ url, type })}</code>\n` +
-        `🔑 密钥: <code>${key}</code>\n` +
+        `🔑 密钥: <code>${key.slice(0, 4)}****${key.slice(-4)}</code>\n` +
         `🌊 Stream: <code>off</code>\n` +
         `🧠 Responses(chat/search): <code>off</code>`,
     );
@@ -4008,6 +5236,10 @@ class ConfigFeature extends BaseFeatureHandler {
       if (cfg.currentChatTag === delTag) {
         cfg.currentChatTag = "";
         cfg.currentChatModel = "";
+      }
+      if (cfg.currentSearchTag === delTag) {
+        cfg.currentSearchTag = "";
+        cfg.currentSearchModel = "";
       }
       if (cfg.currentImageTag === delTag) {
         cfg.currentImageTag = "";
@@ -4698,16 +5930,19 @@ class ImageFeature extends BaseFeatureHandler {
   private aiService: AIService;
   private messageUtils: MessageUtils;
   private httpClient: HttpClient;
+  private operationStore: OperationStore;
 
   constructor(
     aiService: AIService,
     configManagerPromise: Promise<ConfigManager>,
     httpClient: HttpClient,
+    operationStore: OperationStore,
   ) {
     super(configManagerPromise);
     this.aiService = aiService;
     this.messageUtils = new MessageUtils(configManagerPromise, httpClient);
     this.httpClient = httpClient;
+    this.operationStore = operationStore;
   }
 
   async execute(
@@ -4742,7 +5977,9 @@ class ImageFeature extends BaseFeatureHandler {
       return;
     }
 
-    const promptInput = args.slice(1).join(" ").trim();
+    // 旗标参数解析: --n 张数 / --ar 比例 / --s 尺寸 / --q 质量; 数字开头简写 = 张数
+    const parsed = parseImageFlags(args.slice(1));
+    const promptInput = parsed.prompt;
     const replyText = getMessageText(replyMsg).trim();
     const replyImageParts = await getMessageImageParts(replyMsg);
     const messageImageParts = await getMessageImageParts(msg);
@@ -4776,7 +6013,14 @@ class ImageFeature extends BaseFeatureHandler {
         prompt = replyText;
       }
 
-      let images: AIImage[] = [];
+      const genOptions = {
+        count: parsed.count,
+        aspectRatio: parsed.aspectRatio,
+        size: parsed.size,
+        quality: parsed.quality,
+      };
+
+      let result: { images: AIImage[]; providerTag: string; model: string };
       if (imageParts.length > 0) {
         let inputImage = await resolveImagePart(
           imageParts,
@@ -4790,12 +6034,32 @@ class ImageFeature extends BaseFeatureHandler {
             inputImage = { data: pngBuffer, mimeType: "image/png" };
           } catch {}
         }
-        images = await this.aiService.editImage(prompt, inputImage, token);
+        result = await this.aiService.editImage(prompt, inputImage, token);
       } else {
-        images = await this.aiService.generateImage(prompt, token);
+        result = await this.aiService.generateImage(prompt, token, genOptions);
       }
-      if (images.length === 0) throw new Error("AI 回复为空");
-      await this.messageUtils.sendImages(msg, images, prompt, replyToId, token);
+      if (result.images.length === 0) throw new Error("AI 回复为空");
+
+      const sentMessage = await this.messageUtils.sendImages(
+        msg,
+        result.images,
+        prompt,
+        replyToId,
+        token,
+        {
+          poweredByTag: config.currentImageTag,
+          operationHint: prefixes[0],
+        },
+      );
+      if (sentMessage) {
+        this.operationStore.set(Number(sentMessage.id), {
+          kind: "image",
+          providerTag: result.providerTag,
+          model: result.model,
+          prompt,
+          createdAt: Date.now(),
+        });
+      }
       await deleteMessageOrGroup(msg);
     } finally {
       this.aiService.releaseToken(token);
@@ -4810,15 +6074,18 @@ class VideoFeature extends BaseFeatureHandler {
 
   private aiService: AIService;
   private messageUtils: MessageUtils;
+  private operationStore: OperationStore;
 
   constructor(
     aiService: AIService,
     configManagerPromise: Promise<ConfigManager>,
     httpClient: HttpClient,
+    operationStore: OperationStore,
   ) {
     super(configManagerPromise);
     this.aiService = aiService;
     this.messageUtils = new MessageUtils(configManagerPromise, httpClient);
+    this.operationStore = operationStore;
   }
 
   async execute(
@@ -4962,24 +6229,175 @@ class VideoFeature extends BaseFeatureHandler {
         imageParts = allImageParts.slice(0, 4);
       }
 
-      const videos = await this.aiService.generateVideo(
+      const result = await this.aiService.generateVideo(
         finalPrompt,
         imageParts,
         imageMode,
         token,
       );
-      if (videos.length === 0) throw new Error("AI 回复为空");
-      await this.messageUtils.sendVideos(
+      if (result.videos.length === 0) throw new Error("AI 回复为空");
+      const sentMessage = await this.messageUtils.sendVideos(
         msg,
-        videos,
+        result.videos,
         finalPrompt,
         replyToId,
         token,
+        { operationHint: prefixes[0] },
       );
+      if (sentMessage) {
+        this.operationStore.set(Number(sentMessage.id), {
+          kind: "video",
+          providerTag: result.providerTag,
+          model: result.model,
+          prompt: finalPrompt,
+          createdAt: Date.now(),
+        });
+      }
       await deleteMessageOrGroup(msg);
     } finally {
       this.aiService.releaseToken(token);
     }
+  }
+}
+
+// 回复式操作: 回复生成结果发 .ai v / .ai r / .ai m <prompt>
+class MediaOpFeature extends BaseFeatureHandler {
+  readonly name = "生成结果操作";
+  readonly command = ""; // 通过 v/r/m 别名在 cmdHandlers 中路由
+  readonly description = "回复生成结果进行变体/重生成/追加";
+
+  private aiService: AIService;
+  private messageUtils: MessageUtils;
+  private operationStore: OperationStore;
+
+  constructor(
+    aiService: AIService,
+    configManagerPromise: Promise<ConfigManager>,
+    httpClient: HttpClient,
+    operationStore: OperationStore,
+  ) {
+    super(configManagerPromise);
+    this.aiService = aiService;
+    this.messageUtils = new MessageUtils(configManagerPromise, httpClient);
+    this.operationStore = operationStore;
+  }
+
+  private async rerunAsImage(
+    msg: Api.Message,
+    prompt: string,
+  ): Promise<void> {
+    const token = this.aiService.createAbortToken();
+    await sendProcessing(msg, "image");
+    try {
+      const result = await this.aiService.generateImage(prompt, token);
+      if (result.images.length === 0) throw new Error("AI 回复为空");
+      const sentMessage = await this.messageUtils.sendImages(
+        msg,
+        result.images,
+        prompt,
+        undefined,
+        token,
+        { poweredByTag: result.providerTag, operationHint: getPrefixes()[0] },
+      );
+      if (sentMessage) {
+        this.operationStore.set(Number(sentMessage.id), {
+          kind: "image",
+          providerTag: result.providerTag,
+          model: result.model,
+          prompt,
+          createdAt: Date.now(),
+        });
+      }
+    } finally {
+      this.aiService.releaseToken(token);
+    }
+  }
+
+  private async rerunAsVideo(
+    msg: Api.Message,
+    prompt: string,
+  ): Promise<void> {
+    const token = this.aiService.createAbortToken();
+    await sendProcessing(msg, "video");
+    try {
+      const result = await this.aiService.generateVideo(prompt, [], "auto", token);
+      if (result.videos.length === 0) throw new Error("AI 回复为空");
+      const sentMessage = await this.messageUtils.sendVideos(
+        msg,
+        result.videos,
+        prompt,
+        undefined,
+        token,
+        { poweredByTag: result.providerTag, operationHint: getPrefixes()[0] },
+      );
+      if (sentMessage) {
+        this.operationStore.set(Number(sentMessage.id), {
+          kind: "video",
+          providerTag: result.providerTag,
+          model: result.model,
+          prompt,
+          createdAt: Date.now(),
+        });
+      }
+    } finally {
+      this.aiService.releaseToken(token);
+    }
+  }
+
+  async handle(
+    msg: Api.Message,
+    action: string,
+    args: string[],
+    prefixes: string[],
+  ): Promise<void> {
+    const replyMsg = await safeGetReplyMessage(msg);
+    requireUser(!!replyMsg, "请回复一条生成结果消息");
+
+    const op = this.operationStore.get(Number(replyMsg.id));
+    if (!op) {
+      throw new UserError(
+        "回复的消息不是本插件生成的结果,或操作记录已过期 (6 小时)",
+      );
+    }
+
+    if (action === "v") {
+      // 变体: 原提示词 + 变体指令
+      const extra = args.join(" ").trim();
+      const prompt = extra
+        ? `${op.prompt}\n\n变化要求: ${extra}`
+        : `${op.prompt}\n\n生成一个新的变体,与之前不同`;
+      if (op.kind === "image") await this.rerunAsImage(msg, prompt);
+      else await this.rerunAsVideo(msg, prompt);
+      await deleteMessageOrGroup(msg);
+      return;
+    }
+
+    if (action === "r") {
+      // 重生成: 原样重跑
+      if (op.kind === "image") await this.rerunAsImage(msg, op.prompt);
+      else await this.rerunAsVideo(msg, op.prompt);
+      await deleteMessageOrGroup(msg);
+      return;
+    }
+
+    if (action === "m") {
+      // 追加: 在原提示词基础上追加新要求 (仅图片)
+      requireUser(op.kind === "image", "视频暂不支持追加操作");
+      const extra = args.join(" ").trim();
+      requireUser(!!extra, "需要附加提示词,如 .ai m 换成夜景");
+      const prompt = `${op.prompt}\n\n修改要求: ${extra}`;
+      await this.rerunAsImage(msg, prompt);
+      await deleteMessageOrGroup(msg);
+      return;
+    }
+
+    throw new UserError(
+      `未知操作 ${action}\n可用: ${prefixes[0]}ai v [变化描述] | ${prefixes[0]}ai r | ${prefixes[0]}ai m <修改要求>`,
+    );
+  }
+
+  async execute(): Promise<void> {
+    // 不直接注册为子命令,由 AIPlugin.cmdHandlers 路由 v/r/m
   }
 }
 
@@ -4992,7 +6410,9 @@ class AIPlugin extends Plugin {
   private httpClient: HttpClient;
   private featureRegistry: FeatureRegistry;
   private questionFeature: QuestionFeature;
+  private mediaOpFeature: MediaOpFeature;
   private configManagerPromise: Promise<ConfigManager>;
+  private operationStore = new OperationStore();
 
   constructor() {
     super();
@@ -5004,6 +6424,12 @@ class AIPlugin extends Plugin {
       this.aiService,
       this.configManagerPromise,
       this.httpClient,
+    );
+    this.mediaOpFeature = new MediaOpFeature(
+      this.aiService,
+      this.configManagerPromise,
+      this.httpClient,
+      this.operationStore,
     );
     this.registerFeatures();
   }
@@ -5038,6 +6464,7 @@ class AIPlugin extends Plugin {
         this.aiService,
         this.configManagerPromise,
         this.httpClient,
+        this.operationStore,
       ),
     );
     this.featureRegistry.register(
@@ -5045,6 +6472,15 @@ class AIPlugin extends Plugin {
         this.aiService,
         this.configManagerPromise,
         this.httpClient,
+        this.operationStore,
+      ),
+    );
+    this.featureRegistry.register(
+      new MediaOpFeature(
+        this.aiService,
+        this.configManagerPromise,
+        this.httpClient,
+        this.operationStore,
       ),
     );
   }
@@ -5058,7 +6494,7 @@ class AIPlugin extends Plugin {
 <b>⚙️ API 配置:</b>
 • <code>${mainPrefix}ai config add tag url key [type]</code> - 添加 API 配置
 • <code>${mainPrefix}ai config del tag</code> - 删除 API 配置
-• <code>${mainPrefix}ai config type tag openai-compatible|openai|gemini|doubao|moonshot|local-cliproxy</code> - 设置 API 类型. 若不设置, 自动按 URL 特征自动识别
+• <code>${mainPrefix}ai config type tag openai-compatible|openai|gemini|doubao|moonshot|local-cliproxy|muse|fal|zhipu|replicate|kling</code> - 设置 API 类型. 若不设置, 自动按 URL 特征自动识别
 • <code>${mainPrefix}ai config stream tag on|off</code> - 设置 API 流式传输
 • <code>${mainPrefix}ai config responses tag on|off</code> - 设置 chat/search 的 Responses 模式
 • <code>type</code> 可选值: <code>${PROVIDER_TYPE_OPTIONS}</code>
@@ -5072,10 +6508,16 @@ class AIPlugin extends Plugin {
 <b>💬 提问:</b>
 • <code>${mainPrefix}ai input</code> - 向 AI 发起提问
 • <code>${mainPrefix}ai search input</code> - 联网搜索并回答
-• <code>${mainPrefix}ai image prompt</code> - 文生/编辑图片
+• <code>${mainPrefix}ai image [--n 4] [--ar 16:9] [--s 2k] prompt</code> - 生图 (张数/比例/尺寸)
+• <code>${mainPrefix}ai image 4 prompt</code> - 数字开头简写 = 张数
 • <code>${mainPrefix}ai video prompt</code> - 文生/参考图生成视频
 • <code>${mainPrefix}ai video first prompt</code> - 首帧生成视频
 • <code>${mainPrefix}ai video firstlast prompt</code> - 首尾帧生成视频
+
+<b>🔁 生成结果操作</b> (回复生成结果):
+• <code>${mainPrefix}ai v [变化描述]</code> - 生成变体
+• <code>${mainPrefix}ai r</code> - 原样重生成
+• <code>${mainPrefix}ai m &lt;修改要求&gt;</code> - 基于原图追加修改 (仅图片)
 
 <b>✍️ 提示词:</b>
 • <code>${mainPrefix}ai prompt set input</code> - 设置提示词
@@ -5123,6 +6565,11 @@ class AIPlugin extends Plugin {
           await MessageSender.sendOrEdit(trigger || msg, description, {
             parseMode: "html",
           });
+          return;
+        }
+        // 回复式操作: 回复生成结果发 v / r / m
+        if (sub === "v" || sub === "r" || sub === "m") {
+          await this.mediaOpFeature.handle(msg, sub, args.slice(1), prefixes);
           return;
         }
         const handler = this.featureRegistry.getHandler(sub);
@@ -5226,10 +6673,10 @@ class AIPlugin extends Plugin {
         key: "videoDuration",
         label: "视频时长 (秒)",
         type: "number",
-        min: 1,
-        max: 600,
-        default: 30,
-        description: "生成视频的最大时长"
+        min: 5,
+        max: 20,
+        default: 5,
+        description: "生成视频的时长"
       },
       {
         key: "prompt",
@@ -5249,8 +6696,8 @@ class AIPlugin extends Plugin {
         type: "number",
         min: 10,
         max: 600,
-        default: 120,
-        description: "AI 请求超时时间"
+        default: 30,
+        description: "AI 请求超时时间 (生图/生视频不受此限制)"
       },
       {
         key: "telegraphToken",
@@ -5276,13 +6723,24 @@ class AIPlugin extends Plugin {
       },
     ],
     getValues: async (): Promise<Record<string, unknown>> => {
-      const db = await openStore<ProviderConfig>(path.join(createDirectoryInAssets("ai"), "config.json"), {} as any);
-      return db.data as unknown as Record<string, unknown>;
+      const configManager = await this.configManagerPromise;
+      return configManager.getConfig() as unknown as Record<string, unknown>;
     },
     setValues: async (patch: Record<string, unknown>): Promise<void> => {
-      const db = await openStore<ProviderConfig>(path.join(createDirectoryInAssets("ai"), "config.json"), {} as any);
-      Object.assign(db.data, patch);
-      await db.write();
+      const configManager = await this.configManagerPromise;
+      await configManager.updateConfig((cfg) => {
+        for (const [key, value] of Object.entries(patch)) {
+          if (key.includes(".")) {
+            const [parent, child] = key.split(".");
+            if (cfg && typeof cfg === "object") {
+              (cfg as any)[parent] = (cfg as any)[parent] || {};
+              (cfg as any)[parent][child] = value;
+            }
+          } else {
+            (cfg as any)[key] = value;
+          }
+        }
+      });
     },
   };
 }
