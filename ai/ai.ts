@@ -36,6 +36,17 @@ interface TelegraphItem {
   createdAt: string;
 }
 
+interface McpServerConfig {
+  tag: string;
+  url: string;
+  key: string;
+}
+
+interface McpConfig {
+  enabled: boolean;
+  servers: Record<string, McpServerConfig>;
+}
+
 interface DB {
   version?: number;
   configs: Record<string, ProviderConfig>;
@@ -60,6 +71,15 @@ interface DB {
     limit: number;
     list: TelegraphItem[];
   };
+  mcp: McpConfig;
+}
+
+/** 单台 MCP 服务器的工具索引: 生图/生视频工具 + 异步结果轮询工具 */
+interface McpServerTools {
+  server: McpServerConfig;
+  imageTools: McpToolDef[];
+  videoTools: McpToolDef[];
+  resultTool: McpToolDef | null;
 }
 
 type AIContentPart =
@@ -442,9 +462,6 @@ const PROVIDER_HOST_TYPES: Record<string, ProviderType> = {
   ...mapHostsToProviderType(["127.0.0.1", "api.abjj.de"], "local-cliproxy"),
 };
 
-const DEFAULT_PROVIDER_PROFILE: ProviderProfile =
-  PROVIDER_PROFILES[DEFAULT_PROVIDER_TYPE];
-
 const getProviderHost = (url: string): string | null => {
   try {
     return new URL(url).hostname;
@@ -591,17 +608,6 @@ const getMessageText = (m?: Api.Message | null): string => {
   return typeof text === "string" ? text : "";
 };
 
-const buildUserContent = (
-  text: string,
-  images: AIContentPart[],
-): string | AIContentPart[] => {
-  if (images.length === 0) return text;
-  const parts: AIContentPart[] = [];
-  if (text.trim()) parts.push({ type: "text", text });
-  parts.push(...images);
-  return parts;
-};
-
 const buildResponsesInputContent = (
   text: string,
   images: AIContentPart[],
@@ -670,26 +676,37 @@ const requireUser = (condition: any, message: string): void => {
   if (!condition) throw new UserError(message);
 };
 
+/** 校验对应模式已配置 API 与模型, 未配置给出设置指引 */
+const requireAiModeConfig = (config: DB, mode: ProviderMode): void => {
+  const tagKey = `current${mode[0].toUpperCase()}${mode.slice(1)}Tag` as keyof DB;
+  const modelKey = `current${mode[0].toUpperCase()}${mode.slice(1)}Model` as keyof DB;
+  const tag = config[tagKey] as string;
+  const model = config[modelKey] as string;
+  if (tag && model && config.configs[tag]) return;
+  const prefixes = getPrefixes();
+  throw new UserError(
+    `请先配置 API 并设置模型\n使用 ${prefixes[0]}ai config add <tag> <url> <key> [type] 和 ${prefixes[0]}ai model ${mode} <tag> <model-path>`,
+  );
+};
+
 type ProcessingKind = "chat" | "search" | "image" | "video";
 
 const PROCESSING_TEXT: Record<ProcessingKind, string> = {
-  chat: "💬 <b>正在处理 chat 任务</b>",
-  search: "🔎 <b>正在处理 search 任务</b>",
-  image: "🖼️ <b>正在处理 image 任务</b>",
-  video: "🎬 <b>正在处理 video 任务</b>",
+  chat: "💬 <b>AI 正在思考…</b>",
+  search: "🔎 <b>正在联网搜索…</b>",
+  image: "🖼️ <b>正在生成图片…</b>",
+  video: "🎬 <b>正在生成视频…</b>",
 };
 
 const formatErrorForDisplay = (error: any): string => {
-  if (
-    error instanceof UserError ||
+  const isAbort =
     error?.name === "AbortError" ||
     (typeof error?.message === "string" &&
-      error.message.toLowerCase().includes("aborted"))
-  ) {
-    const extracted = extractErrorMessage(error);
-    if (extracted === "请求超时") return `❌ <b>错误:</b> 请求超时`;
-    const msg = error instanceof UserError ? error.message : "操作已取消";
-    return `🚫 ${msg}`;
+      error.message.toLowerCase().includes("aborted"));
+  if (error instanceof UserError || isAbort) {
+    if (extractErrorMessage(error) === "请求超时")
+      return `❌ <b>错误:</b> 请求超时`;
+    return `🚫 ${error instanceof UserError ? error.message : "操作已取消"}`;
   }
   return `❌ <b>错误:</b> ${extractErrorMessage(error)}`;
 };
@@ -711,6 +728,24 @@ const sendErrorMessage = async (
   await MessageSender.sendOrEdit(trigger || msg, formatErrorForDisplay(error), {
     parseMode: "html",
   });
+};
+
+/** Telegraph 长文回复块: Q/A 折叠 + 页面链接 + Powered by */
+const formatTelegraphReply = (
+  telegraphUrl: string,
+  safeQuestion: string,
+  config: DB,
+  poweredByTag: string,
+): string => {
+  const poweredByText = `\n<i>🍀Powered by ${poweredByTag}</i>`;
+  const qBlock = config.collapse
+    ? `Q:\n<blockquote expandable>${safeQuestion}</blockquote>\n`
+    : `Q:\n${safeQuestion}\n`;
+  const aContent = `📰内容较长，Telegraph 观感更好:\n🔗 <a href="${telegraphUrl}">点我阅读内容</a>`;
+  const aBlock = config.collapse
+    ? `A:\n<blockquote expandable>${aContent}</blockquote>${poweredByText}`
+    : `A:\n${aContent}${poweredByText}`;
+  return qBlock + aBlock;
 };
 
 const parseDataUrl = (
@@ -878,63 +913,42 @@ const collectImagePartsFromSingleMessage = async (
   }
 };
 
-const getMessageImageParts = async (
-  msg?: Api.Message,
-): Promise<AIContentPart[]> => {
-  if (!msg?.client) return [];
-
-  const parts: AIContentPart[] = [];
-
+/** 取消息所在相册 (groupedId 相同) 的全部消息, 按 id 升序 */
+const getAlbumMessages = async (msg: Api.Message): Promise<Api.Message[]> => {
   const rawGroupedId = (msg as any).groupedId;
   const groupedId = rawGroupedId ? rawGroupedId.toString() : undefined;
-
-  if (!groupedId) {
-    await collectImagePartsFromSingleMessage(msg, parts);
-    return parts;
-  }
+  if (!groupedId || !msg.client) return [msg];
 
   const peer = msg.chatId || msg.peerId;
   const sameGroupMessages: Api.Message[] = [];
 
   for await (const m of msg.client.iterMessages(peer, { limit: 50 })) {
     if (!(m instanceof Api.Message)) continue;
-
     const g = (m as any).groupedId;
-    if (!g) continue;
-
-    if (g.toString() !== groupedId) continue;
-
+    if (!g || g.toString() !== groupedId) continue;
     sameGroupMessages.push(m);
   }
 
   sameGroupMessages.sort((a, b) => Number(a.id) - Number(b.id));
+  return sameGroupMessages;
+};
 
-  for (const m of sameGroupMessages) {
+const getMessageImageParts = async (
+  msg?: Api.Message,
+): Promise<AIContentPart[]> => {
+  if (!msg?.client) return [];
+
+  const parts: AIContentPart[] = [];
+  for (const m of await getAlbumMessages(msg)) {
     await collectImagePartsFromSingleMessage(m, parts);
   }
-
   return parts;
 };
 
 const getGroupedMessageIds = async (msg: Api.Message): Promise<number[]> => {
   if (!msg?.client) return [];
-  const rawGroupedId = (msg as any).groupedId;
-  const groupedId = rawGroupedId ? rawGroupedId.toString() : undefined;
-  if (!groupedId) return [];
-
-  const peer = msg.chatId || msg.peerId;
-  const ids: number[] = [];
-
-  for await (const m of msg.client.iterMessages(peer, { limit: 50 })) {
-    if (!(m instanceof Api.Message)) continue;
-    const g = (m as any).groupedId;
-    if (!g) continue;
-    if (g.toString() !== groupedId) continue;
-    ids.push(Number(m.id));
-  }
-
+  const ids = (await getAlbumMessages(msg)).map((m) => Number(m.id));
   if (!ids.includes(Number(msg.id))) ids.push(Number(msg.id));
-
   return Array.from(new Set(ids)).sort((a, b) => a - b);
 };
 
@@ -967,54 +981,49 @@ const getHeaderContentType = (headers: unknown): string | undefined => {
   return undefined;
 };
 
-const resolveAIImageData = async (
-  image: AIImage,
-  httpClient: HttpClient,
-  token?: AbortToken,
-): Promise<AIImage | null> => {
-  if (image.data) return image;
-  if (!image.url) return null;
-  const response = await httpClient.request(
-    {
-      url: image.url,
-      method: "GET",
-      responseType: "arraybuffer",
-    },
-    token,
-  );
-  const contentType =
-    getHeaderContentType(response.headers) ||
-    image.mimeType ||
-    "image/jpeg";
-  return { data: Buffer.from(response.data), mimeType: contentType };
-};
-
 const getVideoExtensionForMime = (mimeType: string): string => {
   if (mimeType === "video/webm") return ".webm";
   if (mimeType === "video/quicktime") return ".mov";
   return ".mp4";
 };
 
-const resolveAIVideoData = async (
-  video: AIVideo,
+/** 下载媒体 URL 转 Buffer, content-type 优先取响应头, 兜底 fallbackMime */
+const downloadMediaBuffer = async (
+  url: string,
   httpClient: HttpClient,
+  fallbackMime: string,
   token?: AbortToken,
-): Promise<AIVideo | null> => {
-  if (video.data) return video;
-  if (!video.url) return null;
+): Promise<{ data: Buffer; mimeType: string }> => {
   const response = await httpClient.request(
     {
-      url: video.url,
+      url,
       method: "GET",
       responseType: "arraybuffer",
     },
     token,
   );
-  const contentType =
-    getHeaderContentType(response.headers) ||
-    video.mimeType ||
-    "video/mp4";
+  const contentType = getHeaderContentType(response.headers) || fallbackMime;
   return { data: Buffer.from(response.data), mimeType: contentType };
+};
+
+const resolveAIImageData = (
+  image: AIImage,
+  httpClient: HttpClient,
+  token?: AbortToken,
+): Promise<AIImage | null> => {
+  if (image.data) return Promise.resolve(image);
+  if (!image.url) return Promise.resolve(null);
+  return downloadMediaBuffer(image.url, httpClient, image.mimeType || "image/jpeg", token);
+};
+
+const resolveAIVideoData = (
+  video: AIVideo,
+  httpClient: HttpClient,
+  token?: AbortToken,
+): Promise<AIVideo | null> => {
+  if (video.data) return Promise.resolve(video);
+  if (!video.url) return Promise.resolve(null);
+  return downloadMediaBuffer(video.url, httpClient, video.mimeType || "video/mp4", token);
 };
 
 // 带鉴权头的媒体下载（muse 网关 MEDIA_AUTH_REQUIRED=true 时媒体地址需要 Bearer）
@@ -1466,13 +1475,12 @@ class MessageUtils {
     prompt: string,
     replyToId?: number,
     token?: AbortToken,
-    options?: { poweredByTag?: string; operationHint?: string },
+    options?: { poweredByTag?: string },
   ): Promise<Api.Message | undefined> {
     const config = (await this.configManagerPromise).getConfig();
     return await this.sendMedia(msg, images, prompt, replyToId, token, {
       previewEnabled: config.imagePreview,
       poweredByTag: options?.poweredByTag ?? config.currentImageTag,
-      operationHint: options?.operationHint,
       collapse: config.collapse,
       directory: "ai_images",
       filePrefix: "ai",
@@ -1488,13 +1496,12 @@ class MessageUtils {
     prompt: string,
     replyToId?: number,
     token?: AbortToken,
-    options?: { poweredByTag?: string; operationHint?: string },
+    options?: { poweredByTag?: string },
   ): Promise<Api.Message | undefined> {
     const config = (await this.configManagerPromise).getConfig();
     return await this.sendMedia(msg, videos, prompt, replyToId, token, {
       previewEnabled: config.videoPreview,
       poweredByTag: options?.poweredByTag ?? config.currentVideoTag,
-      operationHint: options?.operationHint,
       collapse: config.collapse,
       directory: "ai_videos",
       filePrefix: "ai_video",
@@ -1516,7 +1523,6 @@ class MessageUtils {
     options: {
       previewEnabled: boolean;
       poweredByTag: string;
-      operationHint?: string;
       collapse: boolean;
       directory: string;
       filePrefix: string;
@@ -1537,10 +1543,7 @@ class MessageUtils {
       ? `<blockquote expandable>${promptText}</blockquote>`
       : promptText;
     const poweredByText = `\n<i>🍀Powered by ${options.poweredByTag}</i>`;
-    const operationHintText = options.operationHint
-      ? `\n<i>↩️ 回复本消息: ${options.operationHint}ai v 变体 | ${options.operationHint}ai r 重生成 | ${options.operationHint}ai m &lt;prompt&gt; 追加</i>`
-      : "";
-    const caption = promptBlock + poweredByText + operationHintText;
+    const caption = promptBlock + poweredByText;
     const mediaDir = createDirectoryInAssets(options.directory);
     const timestamp = Date.now();
     let lastSent: Api.Message | undefined;
@@ -1689,6 +1692,7 @@ class ConfigManager {
       timeout: 30,
       telegraphToken: "",
       telegraph: { enabled: false, limit: 5, list: [] },
+      mcp: { enabled: false, servers: {} },
     };
   }
 
@@ -1870,6 +1874,30 @@ class ConfigManager {
         );
       }
     }
+
+    if (!cfg.mcp || typeof cfg.mcp !== "object") {
+      cfg.mcp = { enabled: false, servers: {} };
+    } else {
+      if (typeof cfg.mcp.enabled !== "boolean") cfg.mcp.enabled = false;
+      if (!cfg.mcp.servers || typeof cfg.mcp.servers !== "object") {
+        cfg.mcp.servers = {};
+      } else {
+        for (const [tag, server] of Object.entries(cfg.mcp.servers)) {
+          const ok =
+            !!server &&
+            typeof server === "object" &&
+            typeof server.tag === "string" &&
+            typeof server.url === "string" &&
+            typeof server.key === "string";
+          if (!ok) {
+            delete cfg.mcp.servers[tag];
+            continue;
+          }
+          // 清理旧版残留的 kind 字段 (新版不再区分 image/video)
+          delete (server as any).kind;
+        }
+      }
+    }
   }
 
   private async notifyListeners(newConfig: DB): Promise<void> {
@@ -1911,6 +1939,70 @@ const applyAuthConfig = (
       Authorization: `Bearer ${config.key}`,
     },
   };
+};
+
+/** 组合鉴权并执行 POST JSON 请求 (provider 适配器的公共样板) */
+const postAuthorizedJson = async (
+  providerConfig: ProviderConfig,
+  modeConfig: ProviderModeConfig,
+  url: string,
+  data: any,
+  token?: AbortToken,
+  extraHeaders?: Record<string, string>,
+  timeoutMs?: number,
+): Promise<any> => {
+  const authMode = resolveAuthMode(
+    getProviderProfile(providerConfig),
+    modeConfig,
+    providerConfig,
+  );
+  const authConfig = applyAuthConfig(
+    authMode,
+    providerConfig,
+    url,
+    { "Content-Type": "application/json", ...(extraHeaders || {}) },
+  );
+  const response = await httpClientRef.request(
+    {
+      url: authConfig.url,
+      method: "POST",
+      headers: authConfig.headers,
+      data,
+      ...(timeoutMs ? { __timeoutMs: timeoutMs } : {}),
+    },
+    token,
+  );
+  return response.data;
+};
+
+/** GET 轮询请求 (带鉴权), 返回响应 data */
+const getAuthorizedJson = async (
+  providerConfig: ProviderConfig,
+  modeConfig: ProviderModeConfig,
+  url: string,
+  token?: AbortToken,
+): Promise<any> => {
+  const authMode = resolveAuthMode(
+    getProviderProfile(providerConfig),
+    modeConfig,
+    providerConfig,
+  );
+  const authConfig = applyAuthConfig(authMode, providerConfig, url, {});
+  const response = await httpClientRef.request(
+    {
+      url: authConfig.url,
+      method: "GET",
+      headers: authConfig.headers,
+    },
+    token,
+  );
+  return response.data;
+};
+
+/** provider 适配器运行时共享的 HttpClient 引用 (AIService 构造时注入) */
+let httpClientRef: HttpClient;
+const setHttpClientRef = (client: HttpClient): void => {
+  httpClientRef = client;
 };
 
 const normalizeOpenAIBaseUrl = (url: string): string => {
@@ -2606,6 +2698,17 @@ const parseImageFlags = (args: string[]): ParsedImageArgs => {
   return out;
 };
 
+/** 组合输入提示词与回复消息文本 (回复带图时以输入为准, 否则合并) */
+const mergeReplyPrompt = (
+  promptInput: string,
+  replyText: string,
+  replyImageCount: number,
+): string => {
+  if (promptInput && replyText && replyImageCount === 0)
+    return `${replyText}\n\n${promptInput}`;
+  return promptInput || replyText;
+};
+
 class MiddlewarePipeline {
   private middlewares: Middleware[] = [];
 
@@ -2770,19 +2873,616 @@ class HttpClient {
   }
 }
 
+// ============ MCP (Streamable HTTP) 客户端 ============
+interface McpToolDef {
+  name: string;
+  description?: string;
+  inputSchema?: any;
+}
+
+interface McpParsedResult {
+  text: string;
+  images: AIImage[];
+  videos: AIVideo[];
+}
+
+const MCP_PROTOCOL_VERSION = "2025-06-18";
+const MCP_HANDSHAKE_TIMEOUT_MS = 30_000;
+const MCP_TOOLS_CACHE_TTL_MS = 60_000;
+const MCP_VIDEO_URL_RE = /(https?:\/\/[^\s"'<>]+\.(?:mp4|webm))(?:\?[^\s"'<>]*)?/i;
+
+/** 解析 tools/call 返回的 content 数组 → 文本/图片/视频 */
+const parseMcpContentArray = (content: any): McpParsedResult => {
+  const out: McpParsedResult = { text: "", images: [], videos: [] };
+  const textParts: string[] = [];
+  // URL 提取的图片单独记录: magpie/muse 等网关的响应文本里带下载链接,
+  // 内容里又内嵌同一张原图, 两处都收会造成"两张相同的图"
+  const urlImages: AIImage[] = [];
+
+  const collectUrl = (url: string, mime?: string) => {
+    const m = mime || "";
+    if (m.startsWith("video/") || MCP_VIDEO_URL_RE.test(url)) {
+      out.videos.push({ url, mimeType: m || "video/mp4" });
+    } else {
+      const dataUrl = parseDataUrl(url);
+      if (dataUrl) {
+        out.images.push({ data: dataUrl.data, mimeType: dataUrl.mimeType });
+      } else {
+        urlImages.push({ url, mimeType: m || "image/png" });
+      }
+    }
+  };
+
+  const visit = (node: any, depth = 0) => {
+    if (!node || depth > 6) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    if (typeof node === "string") {
+      // 文本里可能内嵌 data URI 或媒体 URL
+      const dataUriRe = /data:(image\/[a-zA-Z0-9.+-]+|video\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)/g;
+      let dm: RegExpExecArray | null;
+      let consumed = "";
+      while ((dm = dataUriRe.exec(node))) {
+        consumed += dm[0];
+        if (dm[1].startsWith("video/")) {
+          out.videos.push({
+            data: Buffer.from(dm[2], "base64"),
+            mimeType: dm[1],
+          });
+        } else {
+          out.images.push({ data: Buffer.from(dm[2], "base64"), mimeType: dm[1] });
+        }
+      }
+      const rest = node.replace(dataUriRe, " ");
+      const vm = rest.match(MCP_VIDEO_URL_RE);
+      if (vm) out.videos.push({ url: vm[1], mimeType: "video/mp4" });
+      const im = rest.match(/https?:\/\/[^\s"'<>]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>]*)?/i);
+      // 文本内嵌图片 URL 归入 urlImages: 与内嵌原图并存时属同一张, 去重时丢弃
+      if (im) urlImages.push({ url: im[0], mimeType: "image/png" });
+      textParts.push(consumed ? node.replace(dataUriRe, "[媒体数据]") : node);
+      return;
+    }
+    if (typeof node !== "object") return;
+    const type = typeof node.type === "string" ? node.type : "";
+    if (type === "text" && typeof node.text === "string") {
+      visit(node.text, depth + 1);
+      return;
+    }
+    if (type === "image" || (node.data && node.mimeType && !type)) {
+      const data = typeof node.data === "string" ? node.data : "";
+      const mime = typeof node.mimeType === "string" ? node.mimeType : "image/png";
+      if (data) {
+        if (mime.startsWith("video/")) {
+          out.videos.push({ data: Buffer.from(data, "base64"), mimeType: mime });
+        } else {
+          out.images.push({ data: Buffer.from(data, "base64"), mimeType: mime });
+        }
+      }
+      return;
+    }
+    if (type === "resource_link" && typeof node.url === "string") {
+      collectUrl(node.url, node.mimeType);
+      return;
+    }
+    if (type === "resource" && node.resource) {
+      const r = node.resource;
+      if (typeof r.uri === "string" && /^https?:/.test(r.uri)) {
+        collectUrl(r.uri, r.mimeType);
+      } else if (typeof r.blob === "string") {
+        const mime = typeof r.mimeType === "string" ? r.mimeType : "image/png";
+        if (mime.startsWith("video/")) {
+          out.videos.push({ data: Buffer.from(r.blob, "base64"), mimeType: mime });
+        } else {
+          out.images.push({ data: Buffer.from(r.blob, "base64"), mimeType: mime });
+        }
+      }
+      return;
+    }
+    // 兜底: 通用对象带 url/blob 字段
+    if (typeof node.url === "string" && isHttpUrl(node.url)) {
+      collectUrl(node.url, node.mimeType);
+      return;
+    }
+    for (const value of Object.values(node)) visit(value, depth + 1);
+  };
+
+  visit(content);
+  out.text = textParts.join("\n").trim();
+  // 去重策略: 响应既有内嵌图又带下载 URL 时视为同一张, 内嵌图优先;
+  // 只有纯 URL 图片 (无内嵌) 时才保留 URL 图
+  if (out.images.length === 0 && urlImages.length > 0) {
+    out.images.push(...urlImages);
+  }
+  return out;
+};
+
+class McpClient {
+  private httpClient: HttpClient;
+  /** url -> Mcp-Session-Id */
+  private sessions = new Map<string, string>();
+  /** url -> { tools, at } 工具列表缓存 */
+  private toolsCache = new Map<string, { tools: McpToolDef[]; at: number }>();
+  /** tag -> 会话化服务器引用，避免并发 initialize */
+  private sessionPromises = new Map<string, Promise<void>>();
+
+  constructor(httpClient: HttpClient) {
+    this.httpClient = httpClient;
+  }
+
+  private requestHeaders(server: McpServerConfig, withSession: boolean): Record<string, string> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${server.key}`,
+    };
+    const session = this.sessions.get(server.url);
+    if (withSession && session) headers["Mcp-Session-Id"] = session;
+    return headers;
+  }
+
+  private extractSessionId(headers: unknown): string | undefined {
+    if (!headers || typeof headers !== "object") return undefined;
+    const h = headers as Record<string, unknown>;
+    const raw = h["mcp-session-id"] ?? h["Mcp-Session-Id"];
+    return typeof raw === "string" ? raw : undefined;
+  }
+
+  /** 解析响应体: 标准 JSON 或 SSE (data: 行) */
+  private parseRpcResponse(data: any, requestId: number | string): any {
+    if (data && typeof data === "object" && !Buffer.isBuffer(data) && !isAsyncIterable(data)) {
+      return data;
+    }
+    // SSE 或文本: 找匹配 id 的响应
+    return (async () => {
+      const raw = await readResponseBodyAsText(data);
+      const lines = raw.split(/\r?\n/);
+      const payloads: any[] = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const body = trimmed.slice(5).trim();
+        if (!body || body === "[DONE]") continue;
+        try {
+          payloads.push(JSON.parse(body));
+        } catch {}
+      }
+      const hit = payloads.find(
+        (p) => p?.id === requestId && (p?.result !== undefined || p?.error !== undefined),
+      );
+      if (hit) return hit;
+      // 没有 id 匹配: 返回第一个带 result 的 (通知流里响应可能只来一次)
+      return payloads.find((p) => p?.result !== undefined || p?.error !== undefined) || null;
+    })();
+  }
+
+  private async rawRpc(
+    server: McpServerConfig,
+    body: Record<string, any>,
+    requestId: number,
+    timeoutMs: number,
+    token?: AbortToken,
+  ): Promise<{ status: number; response: any }> {
+    const response = await this.httpClient.request(
+      {
+        url: server.url,
+        method: "POST",
+        headers: this.requestHeaders(server, true),
+        data: body,
+        responseType: "arraybuffer",
+        __timeoutMs: timeoutMs,
+      },
+      token,
+    );
+    let parsed: any = response.data;
+    const contentType = getHeaderContentType(response.headers) || "";
+    if (contentType.includes("text/event-stream") || isAsyncIterable(response.data)) {
+      parsed = await this.parseRpcResponse(response.data, requestId);
+    } else {
+      // arraybuffer → JSON 文本
+      try {
+        const text = Buffer.from(response.data as any).toString("utf8");
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    const sessionId = this.extractSessionId(response.headers);
+    if (sessionId) this.sessions.set(server.url, sessionId);
+    return { status: response.status, response: parsed };
+  }
+
+  private async ensureSession(server: McpServerConfig, token?: AbortToken): Promise<void> {
+    if (this.sessions.has(server.url)) return;
+    const existing = this.sessionPromises.get(server.url);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      let requestId = 1;
+      const { response } = await this.rawRpc(
+        server,
+        {
+          jsonrpc: "2.0",
+          id: requestId,
+          method: "initialize",
+          params: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: "telebox-ai", version: "2.1" },
+          },
+        },
+        requestId,
+        MCP_HANDSHAKE_TIMEOUT_MS,
+        token,
+      );
+      if (response?.error) {
+        throw new Error(`MCP initialize 失败: ${response.error.message || "未知错误"}`);
+      }
+      // initialized 通知 (无需响应)
+      try {
+        await this.httpClient.request(
+          {
+            url: server.url,
+            method: "POST",
+            headers: this.requestHeaders(server, true),
+            data: { jsonrpc: "2.0", method: "notifications/initialized" },
+            __timeoutMs: MCP_HANDSHAKE_TIMEOUT_MS,
+          },
+          token,
+        );
+      } catch {}
+    })();
+
+    this.sessionPromises.set(server.url, promise);
+    try {
+      await promise;
+    } finally {
+      this.sessionPromises.delete(server.url);
+    }
+  }
+
+  private async rpc(
+    server: McpServerConfig,
+    method: string,
+    params: any,
+    timeoutMs: number,
+    token?: AbortToken,
+  ): Promise<any> {
+    await this.ensureSession(server, token);
+    let requestId = Date.now() % 1_000_000 + 1;
+    let { status, response } = await this.rawRpc(
+      server,
+      { jsonrpc: "2.0", id: requestId, method, params },
+      requestId,
+      timeoutMs,
+      token,
+    );
+    // 会话失效 (4xx, 非 401/403): 重建会话重试一次
+    if ((status >= 400 && status < 500 && status !== 401 && status !== 403) || response?.error?.code === -32001) {
+      this.sessions.delete(server.url);
+      await this.ensureSession(server, token);
+      requestId = Date.now() % 1_000_000 + 2;
+      const retry = await this.rawRpc(
+        server,
+        { jsonrpc: "2.0", id: requestId, method, params },
+        requestId,
+        timeoutMs,
+        token,
+      );
+      status = retry.status;
+      response = retry.response;
+    }
+    if (response?.error) {
+      throw new UserError(`MCP ${method} 失败: ${response.error.message || "未知错误"}`);
+    }
+    if (!response) {
+      throw new Error(`MCP ${method} 无有效响应`);
+    }
+    return response.result;
+  }
+
+  async listTools(server: McpServerConfig, token?: AbortToken, force = false): Promise<McpToolDef[]> {
+    const cached = this.toolsCache.get(server.url);
+    if (!force && cached && Date.now() - cached.at < MCP_TOOLS_CACHE_TTL_MS) {
+      return cached.tools;
+    }
+    const result = await this.rpc(server, "tools/list", {}, MCP_HANDSHAKE_TIMEOUT_MS, token);
+    const tools: McpToolDef[] = Array.isArray(result?.tools)
+      ? result.tools.filter(
+          (t: any) => t && typeof t.name === "string",
+        )
+      : [];
+    this.toolsCache.set(server.url, { tools, at: Date.now() });
+    return tools;
+  }
+
+  async callTool(
+    server: McpServerConfig,
+    toolName: string,
+    args: Record<string, any>,
+    token?: AbortToken,
+  ): Promise<McpParsedResult> {
+    const result = await this.rpc(
+      server,
+      "tools/call",
+      { name: toolName, arguments: args },
+      MEDIA_SYNC_TIMEOUT_MS,
+      token,
+    );
+    if (result?.isError) {
+      const errText = Array.isArray(result?.content)
+        ? result.content
+            .filter((c: any) => c?.type === "text")
+            .map((c: any) => c.text)
+            .join("\n")
+        : "";
+      throw new UserError(`MCP 工具 ${toolName} 执行失败: ${errText || "未知错误"}`);
+    }
+    return parseMcpContentArray(result?.content);
+  }
+
+  destroy(): void {
+    this.sessions.clear();
+    this.toolsCache.clear();
+    this.sessionPromises.clear();
+  }
+}
+
+// ============ MCP 工具参数映射与高层生成 ============
+const MCP_PROMPT_KEYS = ["prompt", "text", "query", "message", "input", "description", "content"];
+const MCP_IMAGE_KEYS = ["image", "image_url", "imageUrl", "reference_image", "images", "imageUri", "input_image"];
+const MCP_COUNT_KEYS = ["count", "n", "num_images", "numberOfImages"];
+const MCP_ASPECT_KEYS = ["aspect_ratio", "aspectRatio", "ratio"];
+const MCP_SIZE_KEYS = ["size", "resolution"];
+const MCP_DURATION_KEYS = ["duration", "duration_seconds", "video_duration", "seconds"];
+const MCP_QUALITY_KEYS = ["quality", "style"];
+
+/** 按候选键名从 schema properties 中找参数 (返回实际键名) */
+const findSchemaKey = (
+  schema: any,
+  candidates: string[],
+): string | null => {
+  const props = schema?.properties;
+  if (!props || typeof props !== "object") return null;
+  const keys = Object.keys(props);
+  for (const candidate of candidates) {
+    const hit = keys.find((k) => k.toLowerCase() === candidate.toLowerCase());
+    if (hit) return hit;
+  }
+  // 模糊: 属性名包含候选词
+  for (const candidate of candidates) {
+    const hit = keys.find((k) => k.toLowerCase().includes(candidate.toLowerCase()));
+    if (hit) return hit;
+  }
+  return null;
+};
+
+const firstStringKey = (schema: any, requiredOnly: boolean): string | null => {
+  const props = schema?.properties;
+  if (!props || typeof props !== "object") return null;
+  const keys = Object.keys(props);
+  const required: string[] = Array.isArray(schema?.required) ? schema.required : [];
+  if (requiredOnly) {
+    for (const key of required) {
+      const t = props[key]?.type;
+      if (t === "string" || t === undefined) return key;
+    }
+    return null;
+  }
+  for (const key of keys) {
+    const t = props[key]?.type;
+    if (t === "string" || t === undefined) return key;
+  }
+  return null;
+};
+
+/** 生图/生视频工具名称关键词 (单台服务器可同时暴露多种工具) */
+const MCP_IMAGE_TOOL_RE = /image|img|draw|picture|paint|flux|seedream|cogview/i;
+const MCP_VIDEO_TOOL_RE = /video|clip|animate|movie|seedance|cogvideo|veo/i;
+/** 异步任务结果查询工具 (如 generation_result / task_result / get_result) */
+const MCP_RESULT_TOOL_RE = /^(generation_result|.*result.*|.*task.*status.*|.*poll.*)$/i;
+
+/** MCP 工具暴露给 chat 模型时的 OpenAI function name */
+const mcpOpenAiToolName = (tag: string, toolName: string): string =>
+  `mcp_${tag.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 12)}_${toolName
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, 48)}`.slice(0, 64);
+
+/** 索引单台服务器的工具: 生图/生视频/异步结果查询 */
+const indexMcpServerTools = (server: McpServerConfig, tools: McpToolDef[]): McpServerTools => {
+  const imageTools: McpToolDef[] = [];
+  const videoTools: McpToolDef[] = [];
+  let resultTool: McpToolDef | null = null;
+
+  for (const tool of tools) {
+    if (MCP_RESULT_TOOL_RE.test(tool.name)) {
+      resultTool = resultTool || tool;
+      continue;
+    }
+    if (MCP_IMAGE_TOOL_RE.test(tool.name)) imageTools.push(tool);
+    if (MCP_VIDEO_TOOL_RE.test(tool.name)) videoTools.push(tool);
+  }
+
+  return { server, imageTools, videoTools, resultTool };
+};
+
+/**
+ * 异步任务自动完成: generate_* 工具返回的文本/JSON 里若只有任务 id 而没有媒体,
+ * 且服务器暴露了 result 查询工具, 就自动轮询直到拿到媒体或超时。
+ * 返回补充了媒体的结果。
+ */
+const completeMcpAsyncResult = async (
+  client: McpClient,
+  tools: McpServerTools,
+  submitResult: McpParsedResult,
+  callArgs: Record<string, any>,
+  token?: AbortToken,
+): Promise<McpParsedResult> => {
+  const hasMedia = submitResult.images.length > 0 || submitResult.videos.length > 0;
+  if (hasMedia || !tools.resultTool) return submitResult;
+
+  // 从提交结果文本里提取任务 id 候选
+  // 兼容: JSON "task_id":"x" / id: x / magpie 风格 id "x" / 裸 hex 串
+  const idMatch =
+    submitResult.text.match(/(?:task|job|generation)[_\s-]?id"?\s*[:=]\s*"?([A-Za-z0-9_-]{6,})"?/i) ||
+    submitResult.text.match(/\bid\s*[:=]\s*"?([A-Za-z0-9_-]{6,})"?/i) ||
+    submitResult.text.match(/\bid\s+"([A-Za-z0-9_-]{6,})"/i) ||
+    submitResult.text.match(/\b([a-f0-9]{16,})\b/i);
+  if (!idMatch) return submitResult;
+  const taskId = idMatch[1];
+
+  const sleep = (ms: number, t?: AbortToken) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, ms);
+      t?.signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          reject(new UserError(t?.reason || "操作已取消"));
+        },
+        { once: true },
+      );
+    });
+
+  // 提交结果文本保留为 fallback
+  const merged: McpParsedResult = {
+    text: submitResult.text,
+    images: [...submitResult.images],
+    videos: [...submitResult.videos],
+  };
+
+  const maxAttempts = 100; // 100 * 3s = 5 分钟
+  for (let i = 0; i < maxAttempts; i++) {
+    token?.throwIfAborted();
+    await sleep(i === 0 ? 1500 : 3000, token);
+    try {
+      const probe = await client.callTool(
+        tools.server,
+        tools.resultTool.name,
+        { ...callArgs, task_id: taskId, id: taskId, generation_id: taskId },
+        token,
+      );
+      if (probe.images.length > 0 || probe.videos.length > 0) {
+        merged.images.push(...probe.images);
+        merged.videos.push(...probe.videos);
+        // 任务完成后结果文本比提交时的"任务已提交"更有用
+        if (probe.text) merged.text = probe.text;
+        return merged;
+      }
+      // 失败信号: 明确的失败文案则提前终止
+      if (/失败|failed|error|invalid/i.test(probe.text) && !/排队|处理中|pending|queued|等待/i.test(probe.text)) {
+        merged.text = probe.text;
+        return merged;
+      }
+    } catch (e: any) {
+      // 单次查询失败不终止轮询 (网关瞬时错误), 最后一次则透出
+      if (i === maxAttempts - 1) merged.text = `${merged.text}\n[结果轮询失败: ${String(e?.message || e).slice(0, 200)}]`;
+    }
+  }
+  return merged;
+};
+
+/** 调用指定工具生成媒体 (自动适配异步任务模式) */
+const callMcpGenerateTool = async (
+  client: McpClient,
+  tools: McpServerTools,
+  tool: McpToolDef,
+  prompt: string,
+  opts: {
+    inputImage?: AIImage;
+    count?: number;
+    aspectRatio?: string;
+    size?: string;
+    quality?: string;
+    duration?: number;
+    modelArgs?: Record<string, any>;
+  },
+  token?: AbortToken,
+): Promise<McpParsedResult> => {
+  const args = buildMcpToolArgs(tool, prompt, opts);
+  const result = await client.callTool(tools.server, tool.name, args, token);
+  // 异步任务模式: 提交返回无媒体但有任务 id → 自动轮询 generation_result
+  return await completeMcpAsyncResult(client, tools, result, args, token);
+};
+
+/** 构造 tools/call 参数: prompt 必填 + 可选图片/旗标, 模型已给参数优先 */
+const buildMcpToolArgs = (
+  tool: McpToolDef,
+  prompt: string,
+  opts: {
+    inputImage?: AIImage;
+    count?: number;
+    aspectRatio?: string;
+    size?: string;
+    quality?: string;
+    duration?: number;
+    modelArgs?: Record<string, any>;
+  },
+): Record<string, any> => {
+  const schema = tool.inputSchema || {};
+  const props = schema.properties || {};
+  const args: Record<string, any> = {};
+
+  // 模型透传参数优先 (只保留 schema 声明过的属性)
+  if (opts.modelArgs && typeof opts.modelArgs === "object") {
+    for (const [key, value] of Object.entries(opts.modelArgs)) {
+      if (key in props && value !== undefined && value !== null) {
+        args[key] = value;
+      }
+    }
+  }
+
+  // prompt: 模型没给就按候选键填
+  const promptKey = findSchemaKey(schema, MCP_PROMPT_KEYS) || firstStringKey(schema, true);
+  if (promptKey && args[promptKey] === undefined) args[promptKey] = prompt;
+  else if (!promptKey && !Object.keys(args).length) args.prompt = prompt;
+
+  // 输入图片 (图生图/图生视频)
+  const imageKey = findSchemaKey(schema, MCP_IMAGE_KEYS);
+  if (imageKey && opts.inputImage?.data) {
+    const dataUri = `data:${opts.inputImage.mimeType};base64,${opts.inputImage.data.toString("base64")}`;
+    const prop = props[imageKey] || {};
+    if (prop.type === "array") args[imageKey] = [dataUri];
+    else args[imageKey] = dataUri;
+  }
+
+  // 旗标参数
+  const countKey = findSchemaKey(schema, MCP_COUNT_KEYS);
+  if (countKey && args[countKey] === undefined && opts.count && opts.count > 1)
+    args[countKey] = opts.count;
+  const aspectKey = findSchemaKey(schema, MCP_ASPECT_KEYS);
+  if (aspectKey && args[aspectKey] === undefined && opts.aspectRatio)
+    args[aspectKey] = opts.aspectRatio;
+  const sizeKey = findSchemaKey(schema, MCP_SIZE_KEYS);
+  if (sizeKey && args[sizeKey] === undefined && opts.size) args[sizeKey] = opts.size;
+  const qualityKey = findSchemaKey(schema, MCP_QUALITY_KEYS);
+  if (qualityKey && args[qualityKey] === undefined && opts.quality)
+    args[qualityKey] = opts.quality;
+  const durationKey = findSchemaKey(schema, MCP_DURATION_KEYS);
+  if (durationKey && args[durationKey] === undefined && opts.duration)
+    args[durationKey] = opts.duration;
+
+  return args;
+};
+
 class AIService implements ConfigChangeListener {
   private configManager?: ConfigManager;
   private configManagerPromise: Promise<ConfigManager>;
   private activeTokens: Set<AbortToken> = new Set();
   private httpClient: HttpClient;
+  private mcpClient: McpClient;
   private strategyHandlers: Record<ProviderStrategy, StrategyHandler>;
 
   constructor(
     configManagerPromise: Promise<ConfigManager>,
     httpClient: HttpClient,
+    mcpClient?: McpClient,
   ) {
     this.configManagerPromise = configManagerPromise;
     this.httpClient = httpClient;
+    setHttpClientRef(httpClient);
+    this.mcpClient = mcpClient || new McpClient(httpClient);
     this.strategyHandlers = this.createStrategyHandlers();
 
     this.initConfigListener();
@@ -2888,6 +3588,31 @@ class AIService implements ConfigChangeListener {
       Object.assign(request, modeConfig.videoDefaults.extraParams);
   }
 
+  /** MCP 路由: enabled 时返回全部已添加服务器的工具索引 (不再区分 image/video 选择) */
+  private async resolveMcpServers(
+    token?: AbortToken,
+  ): Promise<{ config: DB; indexed: McpServerTools[] } | null> {
+    const configManager = await this.getConfigManager();
+    const config = configManager.getConfig();
+    const mcp = config.mcp;
+    if (!mcp?.enabled) return null;
+    const tags = Object.keys(mcp.servers);
+    if (tags.length === 0) return null;
+
+    const indexed: McpServerTools[] = [];
+    for (const tag of tags) {
+      const server = mcp.servers[tag];
+      try {
+        const tools = await this.mcpClient.listTools(server, token);
+        indexed.push(indexMcpServerTools(server, tools));
+      } catch {
+        // 单台握手失败不阻塞其他服务器
+      }
+    }
+    if (indexed.length === 0) return null;
+    return { config, indexed };
+  }
+
   private createStrategyHandlers(): Record<ProviderStrategy, StrategyHandler> {
     return {
       "openai-rest": {
@@ -2927,7 +3652,6 @@ class AIService implements ConfigChangeListener {
             ctx.model,
             ctx.prompt,
             ctx.images,
-            ctx.imageMode,
             ctx.modeConfig,
             ctx.token,
           ),
@@ -3368,30 +4092,14 @@ class AIService implements ConfigChangeListener {
       Object.assign(data, modeConfig.imageDefaults.extraParams);
 
     const endpoint = modeConfig.endpoint || "api/v3/images/generations";
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
+    const responseData = await postAuthorizedJson(
+      providerConfig,
       modeConfig,
-      providerConfig,
-    );
-    const authConfig = applyAuthConfig(
-      authMode,
-      providerConfig,
       resolveEndpointUrl(baseUrl, endpoint),
-      {
-        "Content-Type": "application/json",
-      },
-    );
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-      },
+      data,
       token,
     );
-
-    return parseOpenAIStyleImageResponse(response.data);
+    return parseOpenAIStyleImageResponse(responseData);
   }
 
   private async generateImageWithOpenAIRest(
@@ -3404,11 +4112,6 @@ class AIService implements ConfigChangeListener {
   ): Promise<AIImage[]> {
     const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
     let endpoint = modeConfig.endpoint || "images/generations";
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
-      modeConfig,
-      providerConfig,
-    );
 
     const requestModel = model;
 
@@ -3489,24 +4192,15 @@ class AIService implements ConfigChangeListener {
       headers["Content-Type"] = "application/json";
     }
 
-    const authConfig = applyAuthConfig(
-      authMode,
+    const responseData = await postAuthorizedJson(
       providerConfig,
+      modeConfig,
       resolveEndpointUrl(baseUrl, endpoint),
+      data,
+      token,
       headers,
     );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-      },
-      token,
-    );
-
-    return parseOpenAIStyleImageResponse(response.data);
+    return parseOpenAIStyleImageResponse(responseData);
   }
 
   private async generateVideoWithOpenAIRest(
@@ -3514,7 +4208,6 @@ class AIService implements ConfigChangeListener {
     model: string,
     prompt: string,
     images: AIContentPart[],
-    imageMode: VideoImageMode,
     modeConfig: ProviderModeConfig,
     token?: AbortToken,
   ): Promise<AIVideo[]> {
@@ -3637,14 +4330,6 @@ class AIService implements ConfigChangeListener {
     if (model.includes("imagen")) {
       const endpoint = `v1beta/models/${model}:predict`;
       const url = resolveEndpointUrl(baseUrl, endpoint);
-      const authMode = resolveAuthMode(
-        getProviderProfile(providerConfig),
-        modeConfig,
-        providerConfig,
-      );
-      const authConfig = applyAuthConfig(authMode, providerConfig, url, {
-        "Content-Type": "application/json",
-      });
 
       const data: any = {
         instances: [{ prompt: prompt || "" }],
@@ -3654,17 +4339,15 @@ class AIService implements ConfigChangeListener {
         },
       };
 
-      const response = await this.httpClient.request(
-        {
-          url: authConfig.url,
-          method: "POST",
-          headers: authConfig.headers,
-          data,
-        },
+      const response = await postAuthorizedJson(
+        providerConfig,
+        modeConfig,
+        url,
+        data,
         token,
       );
 
-      const predictions = response.data?.predictions || [];
+      const predictions = response?.predictions || [];
       const images: AIImage[] = [];
       for (const p of predictions) {
         if (p.bytesBase64Encoded) {
@@ -3789,26 +4472,8 @@ class AIService implements ConfigChangeListener {
     );
 
     const directResult = extractGeminiVideoResult(response.data);
-    if (directResult?.bytes) {
-      return [
-        {
-          data: Buffer.from(directResult.bytes, "base64"),
-          mimeType: "video/mp4",
-        },
-      ];
-    }
-
-    if (directResult?.uri) {
-      const download = await this.httpClient.request(
-        {
-          url: directResult.uri,
-          method: "GET",
-          responseType: "arraybuffer",
-        },
-        token,
-      );
-      const contentType = getHeaderContentType(download.headers) || "video/mp4";
-      return [{ data: Buffer.from(download.data), mimeType: contentType }];
+    if (directResult) {
+      return await this.downloadGeminiVideoResult(directResult, token);
     }
 
     const operationName = response.data?.name;
@@ -3825,11 +4490,7 @@ class AIService implements ConfigChangeListener {
           providerConfig.key,
         );
         const opResponse = await this.httpClient.request(
-          {
-            url,
-            method: "GET",
-            headers: { "Content-Type": "application/json" },
-          },
+          { url, method: "GET" },
           abortToken,
         );
         return opResponse.data;
@@ -3846,26 +4507,32 @@ class AIService implements ConfigChangeListener {
         }
         return { status: "succeeded", result: data };
       },
-      {
-        maxAttempts: 303,
-        intervalMs: 2000,
-      },
+      { maxAttempts: 303, intervalMs: 2000 },
       token,
     );
 
     const finalResult = extractGeminiVideoResult(operation);
-    if (finalResult?.bytes) {
+    if (finalResult) {
+      return await this.downloadGeminiVideoResult(finalResult, token);
+    }
+
+    throw new Error("视频生成失败");
+  }
+
+  /** gemini 视频结果: bytes 直接解码, uri 下载转本地 (带 content-type) */
+  private async downloadGeminiVideoResult(
+    result: { uri?: string; bytes?: string },
+    token?: AbortToken,
+  ): Promise<AIVideo[]> {
+    if (result.bytes) {
       return [
-        {
-          data: Buffer.from(finalResult.bytes, "base64"),
-          mimeType: "video/mp4",
-        },
+        { data: Buffer.from(result.bytes, "base64"), mimeType: "video/mp4" },
       ];
     }
-    if (finalResult?.uri) {
+    if (result.uri) {
       const download = await this.httpClient.request(
         {
-          url: finalResult.uri,
+          url: result.uri,
           method: "GET",
           responseType: "arraybuffer",
         },
@@ -3874,8 +4541,7 @@ class AIService implements ConfigChangeListener {
       const contentType = getHeaderContentType(download.headers) || "video/mp4";
       return [{ data: Buffer.from(download.data), mimeType: contentType }];
     }
-
-    throw new Error("视频生成失败");
+    return [];
   }
 
   private async generateVideoWithDoubao(
@@ -3901,55 +4567,26 @@ class AIService implements ConfigChangeListener {
     this.applyVideoDefaults(data, modeConfig);
 
     const endpoint = modeConfig.endpoint || "api/v3/contents/generations/tasks";
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
+    const response = await postAuthorizedJson(
+      providerConfig,
       modeConfig,
-      providerConfig,
-    );
-    const authConfig = applyAuthConfig(
-      authMode,
-      providerConfig,
       resolveEndpointUrl(baseUrl, endpoint),
-      {
-        "Content-Type": "application/json",
-      },
-    );
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-      },
+      data,
       token,
     );
 
     const taskId =
-      response.data?.task_id ||
-      response.data?.data?.task_id ||
-      response.data?.data?.id ||
-      response.data?.id;
+      response?.task_id || response?.data?.task_id || response?.data?.id || response?.id;
     if (!taskId) throw new Error("视频生成任务创建失败");
 
     const videoUrl = await pollTask<string>(
-      async (abortToken) => {
-        const pollUrl = resolveEndpointUrl(baseUrl, `${endpoint}/${taskId}`);
-        const authConfig = applyAuthConfig(
-          authMode,
+      async (abortToken) =>
+        await getAuthorizedJson(
           providerConfig,
-          pollUrl,
-          {},
-        );
-        const pollResponse = await this.httpClient.request(
-          {
-            url: authConfig.url,
-            method: "GET",
-            headers: authConfig.headers,
-          },
+          modeConfig,
+          resolveEndpointUrl(baseUrl, `${endpoint}/${taskId}`),
           abortToken,
-        );
-        return pollResponse.data;
-      },
+        ),
       (data): TaskPollResult<string> => {
         const statusRaw = data?.status || data?.data?.status;
         if (statusRaw === "failed") {
@@ -3983,11 +4620,6 @@ class AIService implements ConfigChangeListener {
     token?: AbortToken,
   ): Promise<AIImage[]> {
     const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
-      modeConfig,
-      providerConfig,
-    );
 
     // muse2api 生成耗时经常超过同步 HTTP 等待上限,统一走异步任务接口:
     // POST /v1/images/tasks -> 轮询 GET /v1/images/tasks/{id}
@@ -4002,50 +4634,32 @@ class AIService implements ConfigChangeListener {
       data.response_format = modeConfig.imageDefaults.responseFormat;
     }
 
-    const authConfig = applyAuthConfig(
-      authMode,
+    const response = await postAuthorizedJson(
       providerConfig,
+      modeConfig,
       resolveEndpointUrl(baseUrl, "images/tasks"),
-      { "Content-Type": "application/json" },
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      undefined,
+      MEDIA_SYNC_TIMEOUT_MS,
     );
 
-    const taskId = response.data?.id || response.data?.task_id;
+    const taskId = response?.id || response?.task_id;
     if (!taskId) {
       // 网关不支持异步任务接口时回退同步响应
-      const directImages = parseOpenAIStyleImageResponse(response.data);
+      const directImages = parseOpenAIStyleImageResponse(response);
       if (directImages.length > 0) return this.resolveMuseImages(directImages, providerConfig, token);
       throw new Error("图片生成任务创建失败");
     }
 
     const images = await pollTask<AIImage[]>(
-      async (abortToken) => {
-        const pollAuth = applyAuthConfig(
-          authMode,
+      async (abortToken) =>
+        await getAuthorizedJson(
           providerConfig,
+          modeConfig,
           resolveEndpointUrl(baseUrl, `images/tasks/${taskId}`),
-          {},
-        );
-        const pollResponse = await this.httpClient.request(
-          {
-            url: pollAuth.url,
-            method: "GET",
-            headers: pollAuth.headers,
-          },
           abortToken,
-        );
-        return pollResponse.data;
-      },
+        ),
       (pollData): TaskPollResult<AIImage[]> => {
         const status = pollData?.status;
         if (status === "failed") {
@@ -4113,11 +4727,6 @@ class AIService implements ConfigChangeListener {
     token?: AbortToken,
   ): Promise<AIVideo[]> {
     const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
-      modeConfig,
-      providerConfig,
-    );
 
     const refs = images
       .filter(
@@ -4134,45 +4743,27 @@ class AIService implements ConfigChangeListener {
     };
     if (refs.length > 0) data.images = refs;
 
-    const authConfig = applyAuthConfig(
-      authMode,
+    const response = await postAuthorizedJson(
       providerConfig,
+      modeConfig,
       resolveEndpointUrl(baseUrl, "videos"),
-      { "Content-Type": "application/json" },
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      undefined,
+      MEDIA_SYNC_TIMEOUT_MS,
     );
 
-    const taskId = response.data?.id || response.data?.task_id;
+    const taskId = response?.id || response?.task_id;
     if (!taskId) throw new Error("视频生成任务创建失败");
 
     const videoUrl = await pollTask<string>(
-      async (abortToken) => {
-        const pollAuth = applyAuthConfig(
-          authMode,
+      async (abortToken) =>
+        await getAuthorizedJson(
           providerConfig,
+          modeConfig,
           resolveEndpointUrl(baseUrl, `videos/${taskId}`),
-          {},
-        );
-        const pollResponse = await this.httpClient.request(
-          {
-            url: pollAuth.url,
-            method: "GET",
-            headers: pollAuth.headers,
-          },
           abortToken,
-        );
-        return pollResponse.data;
-      },
+        ),
       (pollData): TaskPollResult<string> => {
         const status = pollData?.status;
         if (status === "failed") {
@@ -4217,12 +4808,6 @@ class AIService implements ConfigChangeListener {
     videoImages?: AIContentPart[],
   ): Promise<{ images: AIImage[]; videos: AIVideo[] }> {
     const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
-      modeConfig,
-      providerConfig,
-    );
-
     const modelPath = model.replace(/^\/+|\/+$/g, "");
     const isQueue = baseUrl.includes("queue.fal.run");
 
@@ -4243,40 +4828,24 @@ class AIService implements ConfigChangeListener {
     }
 
     const submitUrl = resolveEndpointUrl(baseUrl, modelPath);
-    const authConfig = applyAuthConfig(
-      authMode,
+    let result = await postAuthorizedJson(
       providerConfig,
+      modeConfig,
       submitUrl,
-      { "Content-Type": "application/json" },
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      undefined,
+      MEDIA_SYNC_TIMEOUT_MS,
     );
-
-    let result = response.data;
 
     // queue 模式: 返回 {status:"IN_QUEUE", status_url / response_url}
     const statusUrl = result?.status_url;
     const responseUrl = result?.response_url;
     if (isQueue && statusUrl && responseUrl) {
-      result = await pollTask<any>(
-        async (abortToken) => {
-          const pollAuth = applyAuthConfig(authMode, providerConfig, statusUrl, {});
-          const pollResponse = await this.httpClient.request(
-            { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
-            abortToken,
-          );
-          return pollResponse.data;
-        },
-        (pollData): TaskPollResult<any> => {
+      await pollTask<true>(
+        async (abortToken) =>
+          await getAuthorizedJson(providerConfig, modeConfig, statusUrl, abortToken),
+        (pollData): TaskPollResult<true> => {
           const status = pollData?.status;
           if (status === "COMPLETED") {
             return { status: "succeeded", result: true };
@@ -4292,12 +4861,7 @@ class AIService implements ConfigChangeListener {
         { maxAttempts: 300, intervalMs: 2000 },
         token,
       );
-      const finalAuth = applyAuthConfig(authMode, providerConfig, responseUrl, {});
-      const finalResponse = await this.httpClient.request(
-        { url: finalAuth.url, method: "GET", headers: finalAuth.headers },
-        token,
-      );
-      result = finalResponse.data;
+      result = await getAuthorizedJson(providerConfig, modeConfig, responseUrl, token);
     }
 
     const images: AIImage[] = [];
@@ -4355,31 +4919,18 @@ class AIService implements ConfigChangeListener {
     const data: Record<string, any> = { model, prompt };
     if (modeConfig.imageDefaults?.size) data.size = modeConfig.imageDefaults.size;
 
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
+    const responseData = await postAuthorizedJson(
+      providerConfig,
       modeConfig,
-      providerConfig,
-    );
-    const authConfig = applyAuthConfig(
-      authMode,
-      providerConfig,
       resolveEndpointUrl(baseUrl, endpoint),
-      { "Content-Type": "application/json" },
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      undefined,
+      MEDIA_SYNC_TIMEOUT_MS,
     );
 
     // 智谱返回 {data:[{url}]} 类 openai;CogView 部分模型返回 b64_json
-    const images = parseOpenAIStyleImageResponse(response.data);
+    const images = parseOpenAIStyleImageResponse(responseData);
     if (images.length === 0) throw new Error("图片生成失败");
     return images;
   }
@@ -4407,46 +4958,27 @@ class AIService implements ConfigChangeListener {
       Object.assign(data, modeConfig.videoDefaults.extraParams);
     }
 
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
+    const response = await postAuthorizedJson(
+      providerConfig,
       modeConfig,
-      providerConfig,
-    );
-    const authConfig = applyAuthConfig(
-      authMode,
-      providerConfig,
       resolveEndpointUrl(baseUrl, endpoint),
-      { "Content-Type": "application/json" },
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      undefined,
+      MEDIA_SYNC_TIMEOUT_MS,
     );
 
-    const taskId = response.data?.id;
+    const taskId = response?.id;
     if (!taskId) throw new Error("视频生成任务创建失败");
 
     const videoUrl = await pollTask<string>(
-      async (abortToken) => {
-        const pollAuth = applyAuthConfig(
-          authMode,
+      async (abortToken) =>
+        await getAuthorizedJson(
           providerConfig,
+          modeConfig,
           resolveEndpointUrl(baseUrl, `api/paas/v4/videos/generations/${taskId}`),
-          {},
-        );
-        const pollResponse = await this.httpClient.request(
-          { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
           abortToken,
-        );
-        return pollResponse.data;
-      },
+        ),
       (pollData): TaskPollResult<string> => {
         const status = pollData?.task_status;
         if (status === "FAIL") {
@@ -4479,11 +5011,6 @@ class AIService implements ConfigChangeListener {
     videoImages?: AIContentPart[],
   ): Promise<{ images: AIImage[]; videos: AIVideo[] }> {
     const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
-      modeConfig,
-      providerConfig,
-    );
 
     // model 形如 owner/name 或带版本: owner/name:version
     // 带 version 时走通用 v1/predictions 端点 (body.version),否则走 models 端点
@@ -4521,29 +5048,16 @@ class AIService implements ConfigChangeListener {
       Object.assign(data.input, modeConfig.imageDefaults.extraParams);
     }
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      Prefer: "wait", // Replicate 支持同步等待最多 60s,失败则轮询
-    };
-    const authConfig = applyAuthConfig(
-      authMode,
+    // Replicate 支持同步等待最多 60s (Prefer: wait),失败则轮询
+    let prediction = await postAuthorizedJson(
       providerConfig,
+      modeConfig,
       resolveEndpointUrl(baseUrl, endpoint),
-      headers,
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      { Prefer: "wait" },
+      MEDIA_SYNC_TIMEOUT_MS,
     );
-
-    let prediction = response.data;
 
     // Prefer: wait 未生效时返回 starting/processing -> 轮询
     if (
@@ -4554,19 +5068,13 @@ class AIService implements ConfigChangeListener {
       prediction.status !== "canceled"
     ) {
       prediction = await pollTask<any>(
-        async (abortToken) => {
-          const pollAuth = applyAuthConfig(
-            authMode,
+        async (abortToken) =>
+          await getAuthorizedJson(
             providerConfig,
+            modeConfig,
             resolveEndpointUrl(baseUrl, `v1/predictions/${prediction.id}`),
-            {},
-          );
-          const pollResponse = await this.httpClient.request(
-            { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
             abortToken,
-          );
-          return pollResponse.data;
-        },
+          ),
         (pollData): TaskPollResult<any> => {
           const status = pollData?.status;
           if (status === "succeeded") {
@@ -4639,11 +5147,6 @@ class AIService implements ConfigChangeListener {
   ): Promise<AIImage[]> {
     const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
     const endpoint = modeConfig.endpoint || "v1/images/generations";
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
-      modeConfig,
-      providerConfig,
-    );
 
     const data: Record<string, any> = {
       model_name: model,
@@ -4653,42 +5156,28 @@ class AIService implements ConfigChangeListener {
       Object.assign(data, modeConfig.imageDefaults.extraParams);
     }
 
-    const authConfig = applyAuthConfig(
-      authMode,
+    const response = await postAuthorizedJson(
       providerConfig,
+      modeConfig,
       resolveEndpointUrl(baseUrl, endpoint),
-      { "Content-Type": "application/json" },
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      undefined,
+      MEDIA_SYNC_TIMEOUT_MS,
     );
 
-    const taskData = response.data?.data || response.data;
+    const taskData = response?.data || response;
     const taskId = taskData?.task_id || taskData?.id;
     if (!taskId) throw new Error("图片生成任务创建失败");
 
     const result = await pollTask<any>(
-      async (abortToken) => {
-        const pollAuth = applyAuthConfig(
-          authMode,
+      async (abortToken) =>
+        await getAuthorizedJson(
           providerConfig,
+          modeConfig,
           resolveEndpointUrl(baseUrl, `v1/images/generations/${taskId}`),
-          {},
-        );
-        const pollResponse = await this.httpClient.request(
-          { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
           abortToken,
-        );
-        return pollResponse.data;
-      },
+        ),
       (pollData): TaskPollResult<any> => {
         const body = pollData?.data || pollData;
         const status = body?.task_status;
@@ -4731,11 +5220,6 @@ class AIService implements ConfigChangeListener {
   ): Promise<AIVideo[]> {
     const baseUrl = resolveBaseUrl(providerConfig, modeConfig);
     const endpoint = modeConfig.endpoint || "v1/videos/image2video";
-    const authMode = resolveAuthMode(
-      getProviderProfile(providerConfig),
-      modeConfig,
-      providerConfig,
-    );
 
     const ref = await resolveImagePart(images, this.httpClient, token);
     if (!ref?.data) {
@@ -4754,42 +5238,28 @@ class AIService implements ConfigChangeListener {
       Object.assign(data, modeConfig.videoDefaults.extraParams);
     }
 
-    const authConfig = applyAuthConfig(
-      authMode,
+    const response = await postAuthorizedJson(
       providerConfig,
+      modeConfig,
       resolveEndpointUrl(baseUrl, endpoint),
-      { "Content-Type": "application/json" },
-    );
-
-    const response = await this.httpClient.request(
-      {
-        url: authConfig.url,
-        method: "POST",
-        headers: authConfig.headers,
-        data,
-        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
-      },
+      data,
       token,
+      undefined,
+      MEDIA_SYNC_TIMEOUT_MS,
     );
 
-    const taskData = response.data?.data || response.data;
+    const taskData = response?.data || response;
     const taskId = taskData?.task_id || taskData?.id;
     if (!taskId) throw new Error("视频生成任务创建失败");
 
     const videoUrl = await pollTask<string>(
-      async (abortToken) => {
-        const pollAuth = applyAuthConfig(
-          authMode,
+      async (abortToken) =>
+        await getAuthorizedJson(
           providerConfig,
+          modeConfig,
           resolveEndpointUrl(baseUrl, `v1/videos/image2video/${taskId}`),
-          {},
-        );
-        const pollResponse = await this.httpClient.request(
-          { url: pollAuth.url, method: "GET", headers: pollAuth.headers },
           abortToken,
-        );
-        return pollResponse.data;
-      },
+        ),
       (pollData): TaskPollResult<string> => {
         const body = pollData?.data || pollData;
         const status = body?.task_status;
@@ -4838,6 +5308,7 @@ class AIService implements ConfigChangeListener {
 
   async destroy(): Promise<void> {
     this.cancelAllOperations("服务已停止");
+    this.mcpClient.destroy();
     if (this.configManager) this.configManager.unregisterListener(this);
   }
 
@@ -4845,13 +5316,29 @@ class AIService implements ConfigChangeListener {
     question: string,
     images: AIContentPart[] = [],
     token?: AbortToken,
-  ): Promise<{ text: string; images: AIImage[] }> {
+  ): Promise<{ text: string; images: AIImage[]; videos: AIVideo[] }> {
     const { providerConfig, model, config } =
       await this.getCurrentProviderConfig("chat");
     const { modeConfig } = this.resolveMode(providerConfig, "chat", model);
+
+    // MCP 工具循环: enabled 且已添加服务器且 chat 走 openai-rest 时, 暴露全部服务器工具给模型
+    const mcpActive =
+      config.mcp?.enabled && Object.keys(config.mcp?.servers || {}).length > 0;
+    if (mcpActive && modeConfig.strategy === "openai-rest") {
+      return await this.callAIWithMcpTools(
+        providerConfig,
+        model,
+        modeConfig,
+        config,
+        question,
+        images,
+        token,
+      );
+    }
+
     const handler = this.strategyHandlers[modeConfig.strategy]?.chat;
     if (!handler) throw new UserError("当前提供商不支持聊天");
-    return await handler({
+    const result = await handler({
       providerConfig,
       model,
       config,
@@ -4860,6 +5347,297 @@ class AIService implements ConfigChangeListener {
       images,
       token,
     });
+    return { text: result.text, images: result.images, videos: [] };
+  }
+
+  /** 带用户附加图片的 data URI (供 MCP 工具注入) */
+  private async resolveUserImageDatas(
+    images: AIContentPart[],
+    token?: AbortToken,
+  ): Promise<AIImage[]> {
+    const resolved = await resolveImageInputs(images, this.httpClient, token, {
+      allowFailures: true,
+    });
+    return resolved.map((r) => ({ data: r.data, mimeType: r.mimeType }));
+  }
+
+  /** MCP function-calling 循环 (仅 openai-rest chat) */
+  private async callAIWithMcpTools(
+    providerConfig: ProviderConfig,
+    model: string,
+    modeConfig: ProviderModeConfig,
+    config: DB,
+    question: string,
+    images: AIContentPart[],
+    token?: AbortToken,
+  ): Promise<{ text: string; images: AIImage[]; videos: AIVideo[] }> {
+    const mcp = config.mcp;
+    // 全部已添加服务器都暴露给模型 (不再区分 image/video 选择)
+    const servers: McpServerConfig[] = Object.values(mcp.servers);
+
+    // 收集两台服务器的工具, 建立 OpenAI tool name -> {server, tool} 映射
+    interface ChatToolEntry {
+      server: McpServerConfig;
+      tool: McpToolDef;
+    }
+    const entries: ChatToolEntry[] = [];
+    const tools: any[] = [];
+    // tag -> 工具索引 (生图/生视频/异步结果查询), 用于判断生成类工具
+    const serverToolIndexes = new Map<string, McpServerTools>();
+    for (const server of servers) {
+      let defs: McpToolDef[] = [];
+      try {
+        defs = await this.mcpClient.listTools(server, token);
+      } catch (e: any) {
+        // 单台服务器握手失败不阻塞整体, 记录到最终答案
+        entries.push({
+          server,
+          tool: { name: `__error_${server.tag}`, description: String(e?.message || e) },
+        });
+        continue;
+      }
+      const index = indexMcpServerTools(server, defs);
+      serverToolIndexes.set(server.tag, index);
+      // chat 只暴露生图及普通工具: 生视频仅限 .ai video 命令, result 查询由系统自动轮询
+      const chatDefs = defs.filter(
+        (t) =>
+          !index.videoTools.some((vt) => vt.name === t.name) &&
+          index.resultTool?.name !== t.name,
+      );
+      for (const tool of chatDefs) {
+        const openaiName = mcpOpenAiToolName(server.tag, tool.name);
+        entries.push({ server, tool });
+        tools.push({
+          type: "function",
+          function: {
+            name: openaiName,
+            description: tool.description || tool.name,
+            parameters: tool.inputSchema && Object.keys(tool.inputSchema).length ? tool.inputSchema : { type: "object", properties: {} },
+          },
+        });
+      }
+    }
+    // 错误占位条目没有工具可调用, 从映射中移除
+    const callable = entries.filter((e) => e.tool.name !== `__error_${e.server.tag}`);
+    const errorNotes = entries
+      .filter((e) => e.tool.name === `__error_${e.server.tag}`)
+      .map((e) => `[MCP ${e.server.tag}] ${e.tool.description}`)
+      .join("\n");
+
+    if (tools.length === 0) {
+      // 没有任何可用工具: 回落普通 chat
+      const handler = this.strategyHandlers[modeConfig.strategy]?.chat;
+      if (!handler) throw new UserError("当前提供商不支持聊天");
+      const result = await handler({
+        providerConfig,
+        model,
+        config,
+        modeConfig,
+        question,
+        images,
+        token,
+      });
+      const note = errorNotes ? `\n\n⚠️ MCP 服务器连接失败:\n${errorNotes}` : "";
+      return { text: result.text + note, images: result.images, videos: [] };
+    }
+
+    // 预取用户附加图片 (供工具参数注入)
+    const userImageDatas = await this.resolveUserImageDatas(images, token);
+
+    const url = resolveEndpointUrl(
+      resolveBaseUrl(providerConfig, modeConfig),
+      modeConfig.endpoint || "chat/completions",
+    );
+    const authMode = resolveAuthMode(
+      getProviderProfile(providerConfig),
+      modeConfig,
+      providerConfig,
+    );
+    const authConfig = applyAuthConfig(authMode, providerConfig, url, {
+      "Content-Type": "application/json",
+    });
+
+    const sys = (config.prompt || "").trim();
+    // MCP 工具使用引导: chat 只区分"对话/生图", 生视频一律走 .ai video 命令
+    const mcpHint = [
+      "[MCP 工具使用说明]",
+      "- 用户消息附带的图片会自动注入生图工具的图片参数 (作为编辑原图), 无需在参数中重复传图",
+      "- 用户要求画画/修图/改图等生成图片时调用生图工具; 单纯提问/聊天/文字创作则不要调用任何工具",
+      "- 生图工具返回的就是最终结果 (系统已自动等待异步任务完成), 不要再调用 result/查询类工具",
+      "- 你无法生成视频; 用户要求生成视频时请引导其使用视频生成命令",
+    ].join("\n");
+    const sysFull = sys ? `${sys}\n\n${mcpHint}` : mcpHint;
+    const userContent: any[] = [];
+    if (question.trim()) userContent.push({ type: "text", text: question.trim() });
+    for (const img of images) {
+      if (img.type === "image_url") userContent.push(img);
+    }
+    const messages: any[] = [];
+    messages.push({ role: "system", content: sysFull });
+    messages.push({
+      role: "user",
+      content:
+        userContent.length === 0
+          ? question
+          : userContent.length === 1
+            ? userContent[0].text
+            : userContent,
+    });
+
+    const collected: { images: AIImage[]; videos: AIVideo[] } = {
+      images: [],
+      videos: [],
+    };
+    // 跨工具调用媒体去重: 同一媒体 (同 URL 或同内容指纹) 只发送一次
+    // (自动轮询已产出媒体后, 模型可能仍调一次 generation_result, 返回同一张图)
+    const seenMedia = new Set<string>();
+    const pushCollected = (imgs: AIImage[], vids: AIVideo[]) => {
+      const add = (m: AIImage | AIVideo, list: AIImage[] | AIVideo[]) => {
+        const key = m.url
+          ? `u:${m.url}`
+          : m.data
+            ? `d:${m.data.length}:${m.data.slice(-80)}`
+            : JSON.stringify(m);
+        if (seenMedia.has(key)) return;
+        seenMedia.add(key);
+        (list as any[]).push(m);
+      };
+      for (const img of imgs) add(img, collected.images);
+      for (const vid of vids) add(vid, collected.videos);
+    };
+    const MAX_ROUNDS = 5;
+
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      token?.throwIfAborted();
+
+      const response = await this.httpClient.request(
+        {
+          url: authConfig.url,
+          method: "POST",
+          headers: authConfig.headers,
+          data: {
+            model,
+            messages,
+            tools,
+            tool_choice: "auto",
+            stream: false,
+          },
+          __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+        },
+        token,
+      );
+
+      const choice = response.data?.choices?.[0];
+      const message = choice?.message;
+      const toolCalls: any[] = Array.isArray(message?.tool_calls)
+        ? message.tool_calls
+        : [];
+
+      if (toolCalls.length === 0) {
+        // 最终回答
+        const parsed = parseOpenAIChatResponse(response.data);
+        let text = parsed.text;
+        // 不再把文本里提取的图片并入产出——模型常在答案中复述工具产出的
+        // 图片 URL, 会造成同一张图重复发送; 媒体只认 MCP 工具产出渠道
+        if (errorNotes) text += `\n\n⚠️ MCP 服务器连接失败:\n${errorNotes}`;
+        return { text, images: collected.images, videos: collected.videos };
+      }
+
+      // 记录 assistant 的 tool_calls 消息
+      messages.push({
+        role: "assistant",
+        content: message?.content || "",
+        tool_calls: toolCalls,
+      });
+
+      // 执行每个工具调用
+      for (const call of toolCalls) {
+        token?.throwIfAborted();
+        const fnName: string = call?.function?.name || "";
+        let fnArgs: Record<string, any> = {};
+        try {
+          fnArgs = JSON.parse(call?.function?.arguments || "{}");
+        } catch {}
+
+        const entry = callable.find(
+          (e) => mcpOpenAiToolName(e.server.tag, e.tool.name) === fnName,
+        );
+
+        let toolResultText: string;
+        if (!entry) {
+          toolResultText = `未知工具: ${fnName}`;
+        } else {
+          try {
+            const toolOpts = {
+              inputImage: userImageDatas[0],
+              count: typeof fnArgs.count === "number" ? fnArgs.count : undefined,
+              aspectRatio:
+                typeof fnArgs.aspect_ratio === "string"
+                  ? fnArgs.aspect_ratio
+                  : undefined,
+              size: typeof fnArgs.size === "string" ? fnArgs.size : undefined,
+              quality: typeof fnArgs.quality === "string" ? fnArgs.quality : undefined,
+              duration:
+                typeof fnArgs.duration === "number" ? fnArgs.duration : undefined,
+              modelArgs: fnArgs,
+            };
+            // 生成类工具 (生图/生视频) 走异步任务自动完成; 其他工具直接调用
+            const serverIndex = serverToolIndexes.get(entry.server.tag);
+            const isGenerateTool =
+              !!serverIndex &&
+              (serverIndex.imageTools.some((t) => t.name === entry.tool.name) ||
+                serverIndex.videoTools.some((t) => t.name === entry.tool.name));
+            const result = isGenerateTool
+              ? await callMcpGenerateTool(
+                  this.mcpClient,
+                  serverIndex!,
+                  entry.tool,
+                  question,
+                  toolOpts,
+                  token,
+                )
+              : await this.mcpClient.callTool(
+                  entry.server,
+                  entry.tool.name,
+                  buildMcpToolArgs(entry.tool, question, toolOpts),
+                  token,
+                );
+            pushCollected(result.images, result.videos);
+            const parts: string[] = [];
+            if (result.text) parts.push(result.text.slice(0, 800));
+            if (result.images.length) parts.push(`已生成 ${result.images.length} 张图片`);
+            if (result.videos.length) parts.push(`已生成 ${result.videos.length} 个视频`);
+            toolResultText = parts.join("\n") || "工具执行完成，无返回内容";
+          } catch (e: any) {
+            toolResultText = `工具执行失败: ${String(e?.message || e).slice(0, 500)}`;
+          }
+        }
+
+        messages.push({
+          role: "tool",
+          tool_call_id: call?.id || `call_${round}`,
+          content: toolResultText,
+        });
+      }
+    }
+
+    // 轮次耗尽: 让模型做一次无工具总结 (文本里的图片 URL 不再提取, 避免重复)
+    const response = await this.httpClient.request(
+      {
+        url: authConfig.url,
+        method: "POST",
+        headers: authConfig.headers,
+        data: { model, messages, stream: false },
+        __timeoutMs: MEDIA_SYNC_TIMEOUT_MS,
+      },
+      token,
+    );
+    const parsed = parseOpenAIChatResponse(response.data);
+    return {
+      text: parsed.text,
+      images: collected.images,
+      videos: collected.videos,
+    };
   }
 
   async callSearch(
@@ -4896,6 +5674,45 @@ class AIService implements ConfigChangeListener {
       quality?: string;
     },
   ): Promise<{ images: AIImage[]; providerTag: string; model: string }> {
+    // MCP 路由: enabled 时遍历全部已添加服务器, 用各自第一个生图工具生成
+    const mcp = await this.resolveMcpServers(token);
+    if (mcp) {
+      const allImages: AIImage[] = [];
+      let usedTag = "";
+      let usedTool = "";
+      for (const serverTools of mcp.indexed) {
+        const tool = serverTools.imageTools[0] || null;
+        if (!tool) continue;
+        token?.throwIfAborted();
+        try {
+          const result = await callMcpGenerateTool(
+            this.mcpClient,
+            serverTools,
+            tool,
+            prompt,
+            {
+              count: options?.count,
+              aspectRatio: options?.aspectRatio,
+              size: options?.size,
+              quality: options?.quality,
+            },
+            token,
+          );
+          allImages.push(...result.images);
+          if (!usedTag && result.images.length > 0) {
+            usedTag = serverTools.server.tag;
+            usedTool = tool.name;
+          }
+        } catch {
+          // 单台失败继续下一台
+        }
+      }
+      if (allImages.length === 0) {
+        throw new UserError("MCP 服务器均未返回图片");
+      }
+      return { images: allImages, providerTag: usedTag || "mcp", model: usedTool || "mcp" };
+    }
+
     const { providerConfig, model, config } =
       await this.getCurrentProviderConfig("image");
     const { modeConfig } = this.resolveMode(providerConfig, "image", model);
@@ -4927,6 +5744,40 @@ class AIService implements ConfigChangeListener {
     image: AIImage,
     token?: AbortToken,
   ): Promise<{ images: AIImage[]; providerTag: string; model: string }> {
+    // MCP 路由: 带输入图走各服务器的生图工具 (schema 有 image 参数即图生图)
+    const mcp = await this.resolveMcpServers(token);
+    if (mcp) {
+      for (const serverTools of mcp.indexed) {
+        // 编辑优先选带图片参数的工具
+        const tool =
+          serverTools.imageTools.find((t) => findSchemaKey(t.inputSchema, MCP_IMAGE_KEYS)) ||
+          serverTools.imageTools[0] ||
+          null;
+        if (!tool) continue;
+        token?.throwIfAborted();
+        try {
+          const result = await callMcpGenerateTool(
+            this.mcpClient,
+            serverTools,
+            tool,
+            prompt,
+            { inputImage: image },
+            token,
+          );
+          if (result.images.length > 0) {
+            return {
+              images: result.images,
+              providerTag: serverTools.server.tag,
+              model: tool.name,
+            };
+          }
+        } catch {
+          // 单台失败继续下一台
+        }
+      }
+      throw new UserError("MCP 服务器均未返回图片");
+    }
+
     const { providerConfig, model, config } =
       await this.getCurrentProviderConfig("image");
     const { modeConfig } = this.resolveMode(providerConfig, "image", model);
@@ -4959,6 +5810,42 @@ class AIService implements ConfigChangeListener {
     imageMode: VideoImageMode = "auto",
     token?: AbortToken,
   ): Promise<{ videos: AIVideo[]; providerTag: string; model: string }> {
+    // MCP 路由
+    const mcp = await this.resolveMcpServers(token);
+    if (mcp) {
+      const configManager = await this.getConfigManager();
+      const config = configManager.getConfig();
+      const inputImage = await resolveImagePart(images, this.httpClient, token);
+      for (const serverTools of mcp.indexed) {
+        const tool = serverTools.videoTools[0] || null;
+        if (!tool) continue;
+        token?.throwIfAborted();
+        try {
+          const result = await callMcpGenerateTool(
+            this.mcpClient,
+            serverTools,
+            tool,
+            prompt,
+            {
+              inputImage: inputImage || undefined,
+              duration: config.videoDuration,
+            },
+            token,
+          );
+          if (result.videos.length > 0) {
+            return {
+              videos: result.videos,
+              providerTag: serverTools.server.tag,
+              model: tool.name,
+            };
+          }
+        } catch {
+          // 单台失败继续下一台
+        }
+      }
+      throw new UserError("MCP 服务器均未返回视频");
+    }
+
     const { providerConfig, model, config } =
       await this.getCurrentProviderConfig("video");
     const { modeConfig } = this.resolveMode(providerConfig, "video", model);
@@ -4990,7 +5877,7 @@ abstract class BaseFeatureHandler implements FeatureHandler {
 
   protected configManagerPromise: Promise<ConfigManager>;
 
-  protected constructor(configManagerPromise: Promise<ConfigManager>) {
+  constructor(configManagerPromise: Promise<ConfigManager>) {
     this.configManagerPromise = configManagerPromise;
   }
 
@@ -5010,6 +5897,30 @@ abstract class BaseFeatureHandler implements FeatureHandler {
   ): Promise<void> {
     await MessageSender.sendOrEdit(msg, text, { parseMode });
   }
+
+  /** on/off 子命令通用处理: 无参数查询状态, on/off 设置并回复 */
+  protected async handleBooleanToggle(
+    msg: Api.Message,
+    args: string[],
+    state: boolean,
+    apply: (cfg: DB, enabled: boolean) => void,
+    label: string,
+  ): Promise<void> {
+    const arg = args[2]?.toLowerCase();
+    if (!arg) {
+      await this.editMessage(
+        msg,
+        `${label}\n\n📄 当前状态: ${state ? "开启" : "关闭"}`,
+      );
+      return;
+    }
+    requireUser(arg === "on" || arg === "off", "参数必须是 on 或 off");
+    const enabled = arg === "on";
+    const configManager = await this.getConfigManager();
+    await configManager.updateConfig((cfg) => apply(cfg, enabled));
+    const shortLabel = label.replace(/<[^>]+>/g, "").replace(/状态:$/, "");
+    await this.editMessage(msg, `✅ ${shortLabel}已${enabled ? "开启" : "关闭"}`);
+  }
 }
 
 class ConfigFeature extends BaseFeatureHandler {
@@ -5017,15 +5928,26 @@ class ConfigFeature extends BaseFeatureHandler {
   readonly command = "config";
   readonly description = "管理 API 配置";
 
-  constructor(configManagerPromise: Promise<ConfigManager>) {
-    super(configManagerPromise);
-  }
-
   async execute(
     msg: Api.Message,
     args: string[],
     _prefixes: string[],
   ): Promise<void> {
+    const prefixes = getPrefixes();
+    if (args[1]?.toLowerCase() === "help") {
+      await this.editMessage(
+        msg,
+        `<b>⚙️ API 配置</b>\n\n` +
+          `• <code>${prefixes[0]}ai config</code> - 配置列表\n` +
+          `• <code>${prefixes[0]}ai config add tag url key [type]</code> - 添加\n` +
+          `• <code>${prefixes[0]}ai config del tag</code> - 删除\n` +
+          `• <code>${prefixes[0]}ai config type tag &lt;type&gt;</code> - 类型 (不填按 URL 自动识别)\n` +
+          `• <code>${prefixes[0]}ai config stream tag on|off</code> - 流式传输\n` +
+          `• <code>${prefixes[0]}ai config responses tag on|off</code> - Responses 模式\n` +
+          `• type: <code>${PROVIDER_TYPE_OPTIONS}</code>`,
+      );
+      return;
+    }
     const configManager = await this.getConfigManager();
     const config = configManager.getConfig();
 
@@ -5260,15 +6182,22 @@ class ModelFeature extends BaseFeatureHandler {
   readonly command = "model";
   readonly description = "设置 AI 模型";
 
-  constructor(configManagerPromise: Promise<ConfigManager>) {
-    super(configManagerPromise);
-  }
-
   async execute(
     msg: Api.Message,
     args: string[],
     _prefixes: string[],
   ): Promise<void> {
+    const prefixes = getPrefixes();
+    if (args[1]?.toLowerCase() === "help") {
+      await this.editMessage(
+        msg,
+        `<b>🧠 模型设置</b>\n\n` +
+          `• <code>${prefixes[0]}ai model</code> - 当前四模式模型\n` +
+          `• <code>${prefixes[0]}ai model chat|search|image|video tag &lt;model-path&gt;</code>\n\n` +
+          `💡 模型路径以服务端实际列表为准 (如 <code>gpt-image-2</code> / <code>gemini-3.1-flash-image</code> / <code>seedance-1.0-pro</code>)`,
+      );
+      return;
+    }
     const configManager = await this.getConfigManager();
     const config = configManager.getConfig();
 
@@ -5338,15 +6267,22 @@ class PromptFeature extends BaseFeatureHandler {
   readonly command = "prompt";
   readonly description = "管理提示词";
 
-  constructor(configManagerPromise: Promise<ConfigManager>) {
-    super(configManagerPromise);
-  }
-
   async execute(
     msg: Api.Message,
     args: string[],
     _prefixes: string[],
   ): Promise<void> {
+    const prefixes = getPrefixes();
+    if (args[1]?.toLowerCase() === "help") {
+      await this.editMessage(
+        msg,
+        `<b>✍️ 系统提示词</b>\n\n` +
+          `• <code>${prefixes[0]}ai prompt</code> - 查看当前提示词\n` +
+          `• <code>${prefixes[0]}ai prompt set &lt;内容&gt;</code> - 设置 (chat/搜索回答前附加的人设或指令)\n` +
+          `• <code>${prefixes[0]}ai prompt del</code> - 删除`,
+      );
+      return;
+    }
     const configManager = await this.getConfigManager();
     const config = configManager.getConfig();
 
@@ -5388,10 +6324,6 @@ class CollapseFeature extends BaseFeatureHandler {
   readonly command = "collapse";
   readonly description = "设置消息折叠";
 
-  constructor(configManagerPromise: Promise<ConfigManager>) {
-    super(configManagerPromise);
-  }
-
   async execute(
     msg: Api.Message,
     args: string[],
@@ -5427,15 +6359,23 @@ class TelegraphFeature extends BaseFeatureHandler {
   readonly command = "telegraph";
   readonly description = "管理 Telegraph";
 
-  constructor(configManagerPromise: Promise<ConfigManager>) {
-    super(configManagerPromise);
-  }
-
   async execute(
     msg: Api.Message,
     args: string[],
     _prefixes: string[],
   ): Promise<void> {
+    const prefixes = getPrefixes();
+    if (args[1]?.toLowerCase() === "help") {
+      await this.editMessage(
+        msg,
+        `<b>📰 Telegraph 长文</b>\n\n` +
+          `• <code>${prefixes[0]}ai telegraph</code> - 状态与记录\n` +
+          `• <code>${prefixes[0]}ai telegraph on|off</code> - 超长回答自动发布为 Telegraph 页面\n` +
+          `• <code>${prefixes[0]}ai telegraph limit n</code> - 记录容量\n` +
+          `• <code>${prefixes[0]}ai telegraph del 序号|all</code> - 删除记录`,
+      );
+      return;
+    }
     const configManager = await this.getConfigManager();
     const config = configManager.getConfig();
 
@@ -5556,10 +6496,6 @@ class TimeoutFeature extends BaseFeatureHandler {
   readonly command = "timeout";
   readonly description = "设置请求超时";
 
-  constructor(configManagerPromise: Promise<ConfigManager>) {
-    super(configManagerPromise);
-  }
-
   async execute(
     msg: Api.Message,
     args: string[],
@@ -5618,7 +6554,6 @@ class QuestionFeature extends BaseFeatureHandler {
   private async runQuestion(
     msg: Api.Message,
     question: string,
-    trigger?: Api.Message,
   ): Promise<void> {
     this.cancelCurrentOperation();
 
@@ -5626,7 +6561,7 @@ class QuestionFeature extends BaseFeatureHandler {
     this.activeToken = token;
 
     try {
-      await this.handleQuestion(msg, question, trigger, token);
+      await this.handleQuestion(msg, question, token);
     } finally {
       this.activeToken = undefined;
       this.aiService.releaseToken(token);
@@ -5642,31 +6577,21 @@ class QuestionFeature extends BaseFeatureHandler {
     await this.runQuestion(msg, question);
   }
 
-  async askFromReply(msg: Api.Message, trigger?: Api.Message): Promise<void> {
+  async askFromReply(msg: Api.Message): Promise<void> {
     const replyMsg = await safeGetReplyMessage(msg);
     requireUser(!!replyMsg, "至少需要一条提示");
     const question = getMessageText(replyMsg).trim();
-    await this.runQuestion(msg, question, trigger);
+    await this.runQuestion(msg, question);
   }
 
   async handleQuestion(
     msg: Api.Message,
     question: string,
-    trigger?: Api.Message,
     token?: AbortToken,
   ): Promise<void> {
     const config = await this.getConfig();
 
-    if (
-      !config.currentChatTag ||
-      !config.currentChatModel ||
-      !config.configs[config.currentChatTag]
-    ) {
-      const prefixes = getPrefixes();
-      throw new UserError(
-        `请先配置 API 并设置模型\n使用 ${prefixes[0]}ai config add <tag> <url> <key> [type] 和 ${prefixes[0]}ai model chat <tag> <model-path>`,
-      );
-    }
+    requireAiModeConfig(config, "chat");
 
     token?.throwIfAborted();
 
@@ -5705,6 +6630,28 @@ class QuestionFeature extends BaseFeatureHandler {
     const formattedAnswer = `Q:\n${safeQuestion}\n\nA:\n${htmlAnswer}`;
 
     token?.throwIfAborted();
+
+    // chat 工具产出 (MCP) 的媒体: 先发媒体再发答案/或答案后发
+    if (response.images.length > 0) {
+      await this.messageUtils.sendImages(
+        msg,
+        response.images,
+        question,
+        replyToId,
+        token,
+        { poweredByTag: config.currentChatTag },
+      );
+    }
+    if (response.videos.length > 0) {
+      await this.messageUtils.sendVideos(
+        msg,
+        response.videos,
+        question,
+        replyToId,
+        token,
+        { poweredByTag: config.currentChatTag },
+      );
+    }
 
     if (config.telegraph.enabled && formattedAnswer.length > 4050) {
       await this.handleLongContentWithTelegraph(
@@ -5745,18 +6692,10 @@ class QuestionFeature extends BaseFeatureHandler {
       token,
     );
 
-    const poweredByText = `\n<i>🍀Powered by ${config.currentChatTag}</i>`;
     const safeQuestion = htmlEscape(question);
-    const questionBlock = config.collapse
-      ? `Q:\n<blockquote expandable>${safeQuestion}</blockquote>\n`
-      : `Q:\n${safeQuestion}\n`;
-    const answerBlock = config.collapse
-      ? `A:\n<blockquote expandable>📰内容比较长，Telegraph 观感更好喔:\n🔗 <a href="${telegraphResult.url}">点我阅读内容</a></blockquote>${poweredByText}`
-      : `A:\n📰内容比较长，Telegraph 观感更好喔:\n🔗 <a href="${telegraphResult.url}">点我阅读内容</a>${poweredByText}`;
-
     await MessageSender.sendNew(
       msg,
-      questionBlock + answerBlock,
+      formatTelegraphReply(telegraphResult.url, safeQuestion, config, config.currentChatTag),
       { parseMode: "html", linkPreview: false },
       replyToId,
     );
@@ -5792,7 +6731,6 @@ class SearchFeature extends BaseFeatureHandler {
     args: string[],
     _prefixes: string[],
   ): Promise<void> {
-    const prefixes = getPrefixes();
     const config = await this.getConfig();
 
     const promptInput = args.slice(1).join(" ").trim();
@@ -5800,15 +6738,7 @@ class SearchFeature extends BaseFeatureHandler {
     const replyMsg = await safeGetReplyMessage(msg);
     requireUser(!!promptInput || !!replyMsg, "至少需要一条提示");
 
-    if (
-      !config.currentSearchTag ||
-      !config.currentSearchModel ||
-      !config.configs[config.currentSearchTag]
-    ) {
-      throw new UserError(
-        `请先配置 API 并设置模型\n使用 ${prefixes[0]}ai config add <tag> <url> <key> [type] 和 ${prefixes[0]}ai model search <tag> <model-path>`,
-      );
-    }
+    requireAiModeConfig(config, "search");
 
     await sendProcessing(msg, "search");
 
@@ -5882,17 +6812,9 @@ class SearchFeature extends BaseFeatureHandler {
           token,
         );
 
-        const poweredByText = `\n<i>🍀Powered by ${config.currentSearchTag}</i>`;
-        const qBlock = config.collapse
-          ? `Q:\n<blockquote expandable>${safeQuestion}</blockquote>\n`
-          : `Q:\n${safeQuestion}\n`;
-        const aBlock = config.collapse
-          ? `A:\n<blockquote expandable>📰内容较长，Telegraph 观感更好：\n🔗 <a href="${telegraphResult.url}">点我阅读内容</a></blockquote>${poweredByText}`
-          : `A:\n📰内容较长，Telegraph 观感更好：\n🔗 <a href="${telegraphResult.url}">点我阅读内容</a>${poweredByText}`;
-
         await MessageSender.sendNew(
           msg,
-          qBlock + aBlock,
+          formatTelegraphReply(telegraphResult.url, safeQuestion, config, config.currentSearchTag),
           { parseMode: "html", linkPreview: false },
           replyToId,
         );
@@ -5921,6 +6843,50 @@ class SearchFeature extends BaseFeatureHandler {
     }
   }
 }
+
+/** 发送图片/视频并记录到操作存储 (供回复式 v/r/m 使用) */
+const sendAndRecordMedia = async (
+  messageUtils: MessageUtils,
+  operationStore: OperationStore,
+  msg: Api.Message,
+  params: {
+    kind: "image" | "video";
+    media: AIImage[] | AIVideo[];
+    prompt: string;
+    replyToId?: number;
+    token?: AbortToken;
+    poweredByTag: string;
+    result: { providerTag: string; model: string };
+  },
+): Promise<void> => {
+  const sentMessage =
+    params.kind === "image"
+      ? await messageUtils.sendImages(
+          msg,
+          params.media as AIImage[],
+          params.prompt,
+          params.replyToId,
+          params.token,
+          { poweredByTag: params.poweredByTag },
+        )
+      : await messageUtils.sendVideos(
+          msg,
+          params.media as AIVideo[],
+          params.prompt,
+          params.replyToId,
+          params.token,
+          { poweredByTag: params.poweredByTag },
+        );
+  if (sentMessage) {
+    operationStore.set(Number(sentMessage.id), {
+      kind: params.kind,
+      providerTag: params.result.providerTag,
+      model: params.result.model,
+      prompt: params.prompt,
+      createdAt: Date.now(),
+    });
+  }
+};
 
 class ImageFeature extends BaseFeatureHandler {
   readonly name = "图片生成";
@@ -5951,6 +6917,18 @@ class ImageFeature extends BaseFeatureHandler {
     _prefixes: string[],
   ): Promise<void> {
     const prefixes = getPrefixes();
+    if (args[1]?.toLowerCase() === "help") {
+      await this.editMessage(
+        msg,
+        `<b>🖼️ 生图</b>\n\n` +
+          `• <code>${prefixes[0]}ai image &lt;提示词&gt;</code> - 生图\n` +
+          `• 旗标: <code>--n 4</code> 张数 | <code>--ar 16:9</code> 比例 | <code>--s 2k</code> 尺寸 | <code>--q hd</code> 质量\n` +
+          `• <code>${prefixes[0]}ai image 4 提示词</code> - 数字开头 = 张数\n` +
+          `• 回复图片 + <code>${prefixes[0]}ai image &lt;要求&gt;</code> - 图生图编辑\n` +
+          `• <code>${prefixes[0]}ai image preview on|off</code> - 图片预览`,
+      );
+      return;
+    }
     const configManager = await this.getConfigManager();
     const config = configManager.getConfig();
     const replyMsg = await safeGetReplyMessage(msg);
@@ -5958,21 +6936,14 @@ class ImageFeature extends BaseFeatureHandler {
 
     const subCommand = args[1]?.toLowerCase();
     if (subCommand === "preview") {
-      const state = args[2]?.toLowerCase();
-      if (!state) {
-        await this.editMessage(
-          msg,
-          `🖼️ <b>图片预览状态:</b>\n\n📄 当前状态: ${config.imagePreview ? "开启" : "关闭"}`,
-        );
-        return;
-      }
-      requireUser(state === "on" || state === "off", "参数必须是 on 或 off");
-      await configManager.updateConfig((cfg) => {
-        cfg.imagePreview = state === "on";
-      });
-      await this.editMessage(
+      await this.handleBooleanToggle(
         msg,
-        `✅ 图片预览已${state === "on" ? "开启" : "关闭"}`,
+        args,
+        config.imagePreview,
+        (cfg, enabled) => {
+          cfg.imagePreview = enabled;
+        },
+        "🖼️ <b>图片预览状态:</b>",
       );
       return;
     }
@@ -5988,30 +6959,13 @@ class ImageFeature extends BaseFeatureHandler {
     const hasPrompt = !!promptInput || !!replyText;
     requireUser(hasPrompt, "至少需要一条文字提示");
 
-    if (
-      !config.currentImageTag ||
-      !config.currentImageModel ||
-      !config.configs[config.currentImageTag]
-    ) {
-      throw new UserError(
-        `请先配置 API 并设置模型\n使用 ${prefixes[0]}ai config add <tag> <url> <key> [type] 和 ${prefixes[0]}ai model image <tag> <model-path>`,
-      );
-    }
+    requireAiModeConfig(config, "image");
 
     const token = this.aiService.createAbortToken();
     await sendProcessing(msg, "image");
 
     try {
-      let prompt = "";
-      if (promptInput && replyText && replyImageParts.length === 0) {
-        prompt = `${replyText}\n\n${promptInput}`;
-      } else if (promptInput && replyImageParts.length > 0) {
-        prompt = promptInput;
-      } else if (promptInput) {
-        prompt = promptInput;
-      } else {
-        prompt = replyText;
-      }
+      const prompt = mergeReplyPrompt(promptInput, replyText, replyImageParts.length);
 
       const genOptions = {
         count: parsed.count,
@@ -6040,26 +6994,15 @@ class ImageFeature extends BaseFeatureHandler {
       }
       if (result.images.length === 0) throw new Error("AI 回复为空");
 
-      const sentMessage = await this.messageUtils.sendImages(
-        msg,
-        result.images,
+      await sendAndRecordMedia(this.messageUtils, this.operationStore, msg, {
+        kind: "image",
+        media: result.images,
         prompt,
         replyToId,
         token,
-        {
-          poweredByTag: config.currentImageTag,
-          operationHint: prefixes[0],
-        },
-      );
-      if (sentMessage) {
-        this.operationStore.set(Number(sentMessage.id), {
-          kind: "image",
-          providerTag: result.providerTag,
-          model: result.model,
-          prompt,
-          createdAt: Date.now(),
-        });
-      }
+        poweredByTag: config.currentImageTag,
+        result,
+      });
       await deleteMessageOrGroup(msg);
     } finally {
       this.aiService.releaseToken(token);
@@ -6094,6 +7037,19 @@ class VideoFeature extends BaseFeatureHandler {
     _prefixes: string[],
   ): Promise<void> {
     const prefixes = getPrefixes();
+    if (args[1]?.toLowerCase() === "help") {
+      await this.editMessage(
+        msg,
+        `<b>🎬 生视频</b>\n\n` +
+          `• <code>${prefixes[0]}ai video &lt;提示词&gt;</code> - 文生/参考图视频\n` +
+          `• <code>${prefixes[0]}ai video first &lt;提示词&gt;</code> - 首帧生视频 (回复图片)\n` +
+          `• <code>${prefixes[0]}ai video firstlast &lt;提示词&gt;</code> - 首尾帧 (回复两张图)\n` +
+          `• <code>${prefixes[0]}ai video audio on|off</code> - 音频轨\n` +
+          `• <code>${prefixes[0]}ai video duration &lt;5-20&gt;</code> - 时长 (秒)\n` +
+          `• <code>${prefixes[0]}ai video preview on|off</code> - 预览`,
+      );
+      return;
+    }
     const configManager = await this.getConfigManager();
     const config = configManager.getConfig();
     const replyMsg = await safeGetReplyMessage(msg);
@@ -6103,40 +7059,26 @@ class VideoFeature extends BaseFeatureHandler {
     let imageMode: VideoImageMode = "auto";
     let promptStartIndex = 1;
     if (subCommand === "preview") {
-      const state = args[2]?.toLowerCase();
-      if (!state) {
-        await this.editMessage(
-          msg,
-          `🎬 <b>视频预览状态:</b>\n\n📄 当前状态: ${config.videoPreview ? "开启" : "关闭"}`,
-        );
-        return;
-      }
-      requireUser(state === "on" || state === "off", "参数必须是 on 或 off");
-      await configManager.updateConfig((cfg) => {
-        cfg.videoPreview = state === "on";
-      });
-      await this.editMessage(
+      await this.handleBooleanToggle(
         msg,
-        `✅ 视频预览已${state === "on" ? "开启" : "关闭"}`,
+        args,
+        config.videoPreview,
+        (cfg, enabled) => {
+          cfg.videoPreview = enabled;
+        },
+        "🎬 <b>视频预览状态:</b>",
       );
       return;
     }
     if (subCommand === "audio") {
-      const state = args[2]?.toLowerCase();
-      if (!state) {
-        await this.editMessage(
-          msg,
-          `🔊 <b>视频音频状态:</b>\n\n📄 当前状态: ${config.videoAudio ? "开启" : "关闭"}`,
-        );
-        return;
-      }
-      requireUser(state === "on" || state === "off", "参数必须是 on 或 off");
-      await configManager.updateConfig((cfg) => {
-        cfg.videoAudio = state === "on";
-      });
-      await this.editMessage(
+      await this.handleBooleanToggle(
         msg,
-        `✅ 视频音频已${state === "on" ? "开启" : "关闭"}`,
+        args,
+        config.videoAudio,
+        (cfg, enabled) => {
+          cfg.videoAudio = enabled;
+        },
+        "🔊 <b>视频音频状态:</b>",
       );
       return;
     }
@@ -6173,31 +7115,14 @@ class VideoFeature extends BaseFeatureHandler {
     const replyImageParts = await getMessageImageParts(replyMsg);
     const messageImageParts = await getMessageImageParts(msg);
 
-    let finalPrompt = "";
-    if (promptInput && replyText && replyImageParts.length === 0) {
-      finalPrompt = `${replyText}\n\n${promptInput}`;
-    } else if (promptInput && replyImageParts.length > 0) {
-      finalPrompt = promptInput;
-    } else if (promptInput) {
-      finalPrompt = promptInput;
-    } else {
-      finalPrompt = replyText;
-    }
+    const finalPrompt = mergeReplyPrompt(promptInput, replyText, replyImageParts.length);
 
     const allImageParts = [...replyImageParts, ...messageImageParts];
     const hasPrompt = !!finalPrompt.trim();
 
     requireUser(hasPrompt || allImageParts.length > 0, "至少需要一条提示");
 
-    if (
-      !config.currentVideoTag ||
-      !config.currentVideoModel ||
-      !config.configs[config.currentVideoTag]
-    ) {
-      throw new UserError(
-        `请先配置 API 并设置模型\n使用 ${prefixes[0]}ai config add <tag> <url> <key> [type] 和 ${prefixes[0]}ai model video <tag> <model-path>`,
-      );
-    }
+    requireAiModeConfig(config, "video");
 
     const token = this.aiService.createAbortToken();
     await sendProcessing(msg, "video");
@@ -6236,23 +7161,15 @@ class VideoFeature extends BaseFeatureHandler {
         token,
       );
       if (result.videos.length === 0) throw new Error("AI 回复为空");
-      const sentMessage = await this.messageUtils.sendVideos(
-        msg,
-        result.videos,
-        finalPrompt,
+      await sendAndRecordMedia(this.messageUtils, this.operationStore, msg, {
+        kind: "video",
+        media: result.videos,
+        prompt: finalPrompt,
         replyToId,
         token,
-        { operationHint: prefixes[0] },
-      );
-      if (sentMessage) {
-        this.operationStore.set(Number(sentMessage.id), {
-          kind: "video",
-          providerTag: result.providerTag,
-          model: result.model,
-          prompt: finalPrompt,
-          createdAt: Date.now(),
-        });
-      }
+        poweredByTag: result.providerTag,
+        result,
+      });
       await deleteMessageOrGroup(msg);
     } finally {
       this.aiService.releaseToken(token);
@@ -6260,7 +7177,173 @@ class VideoFeature extends BaseFeatureHandler {
   }
 }
 
-// 回复式操作: 回复生成结果发 .ai v / .ai r / .ai m <prompt>
+// MCP 服务器管理: .ai mcp 状态/add/del/on/off/tools/help
+class McpFeature extends BaseFeatureHandler {
+  readonly name = "MCP 服务器管理";
+  readonly command = "mcp";
+  readonly description = "管理 MCP 服务器 (生图/生视频/chat 工具)";
+
+  private mcpClient: McpClient;
+
+  constructor(
+    configManagerPromise: Promise<ConfigManager>,
+    mcpClient: McpClient,
+  ) {
+    super(configManagerPromise);
+    this.mcpClient = mcpClient;
+  }
+
+  private maskKey(key: string): string {
+    if (!key) return "";
+    return key.length <= 8 ? "***" : `${key.slice(0, 4)}****${key.slice(-4)}`;
+  }
+
+  private serverLine(server: McpServerConfig): string {
+    return `🔌 <code>${htmlEscape(server.tag)}</code>\n   ${htmlEscape(server.url)}\n   🔑 ${this.maskKey(server.key)}`;
+  }
+
+  async execute(
+    msg: Api.Message,
+    args: string[],
+    _prefixes: string[],
+  ): Promise<void> {
+    const configManager = await this.getConfigManager();
+    const config = configManager.getConfig();
+    const prefixes = getPrefixes();
+    const mcp = config.mcp;
+
+    if (args.length < 2) {
+      // 状态展示
+      const servers = Object.values(mcp.servers);
+      let text =
+        `🔌 <b>MCP 服务器状态:</b>\n\n` +
+        `⚡ 总开关: ${mcp.enabled ? "✅ 开启" : "❌ 关闭"}\n`;
+      if (servers.length > 0) {
+        text += `\n📋 服务器 (${servers.length}):\n`;
+        text += servers.map((s) => this.serverLine(s)).join("\n\n");
+      } else {
+        text += `\n暂无服务器。添加: <code>${prefixes[0]}ai mcp add tag url key</code>`;
+      }
+      text += `\n\n开启后: .ai image 遍历全部服务器生成; .ai 对话中模型可调用生图工具; .ai video 走生视频工具`;
+      await this.editMessage(msg, text);
+      return;
+    }
+
+    const action = args[1].toLowerCase();
+
+    if (action === "add") {
+      requireUser(
+        !!(msg as any).savedPeerId,
+        "出于安全考虑，禁止在公开场景添加/修改 API 密钥",
+      );
+      requireUser(args.length >= 5, "参数格式错误");
+      const tag = args[2];
+      const url = args[3];
+      const key = args[4];
+      requireUser(!!tag && !!url && !!key, "参数格式错误");
+      requireUser(isHttpUrl(url), "url 必须是 http(s) 地址");
+      requireUser(key.length >= 4, "API 密钥长度过短");
+
+      await configManager.updateConfig((cfg) => {
+        cfg.mcp.servers[tag] = { tag, url, key };
+      });
+
+      await this.editMessage(
+        msg,
+        `✅ MCP 服务器已添加:\n\n` +
+          `🏷️ 标签: <code>${htmlEscape(tag)}</code>\n` +
+          `🔗 地址: <code>${htmlEscape(url)}</code>\n` +
+          `🔑 密钥: <code>${this.maskKey(key)}</code>\n\n` +
+          `💡 可用 <code>${prefixes[0]}ai mcp tools ${htmlEscape(tag)}</code> 查看工具列表`,
+      );
+      return;
+    }
+
+    if (action === "del") {
+      const tag = args[2];
+      requireUser(!!tag, "参数格式错误");
+      requireUser(!!mcp.servers[tag], "配置不存在");
+      await configManager.updateConfig((cfg) => {
+        delete cfg.mcp.servers[tag];
+      });
+      await this.editMessage(msg, `✅ 已删除 MCP 服务器: ${htmlEscape(tag)}`);
+      return;
+    }
+
+    if (action === "on" || action === "off") {
+      const enabled = action === "on";
+      if (enabled) {
+        requireUser(
+          Object.keys(mcp.servers).length > 0,
+          "还没有添加 MCP 服务器",
+        );
+      }
+      await configManager.updateConfig((cfg) => {
+        cfg.mcp.enabled = enabled;
+      });
+      await this.editMessage(
+        msg,
+        enabled
+          ? `✅ MCP 已开启 (${Object.keys(mcp.servers).length} 台服务器全部参与)\n.ai image/video/chat 优先走 MCP, .ai mcp off 后回落普通 API`
+          : "❌ MCP 已关闭, 生图/生视频/chat 回落普通 API",
+      );
+      return;
+    }
+
+    if (action === "tools") {
+      const tag = args[2];
+      requireUser(!!tag, "参数格式错误");
+      const server = mcp.servers[tag];
+      requireUser(!!server, `配置不存在: ${htmlEscape(tag)}`);
+      await this.editMessage(msg, `🔍 正在获取 <code>${htmlEscape(tag)}</code> 的工具列表...`);
+      const tools = await this.mcpClient.listTools(server, undefined, true);
+      if (tools.length === 0) {
+        await this.editMessage(
+          msg,
+          `🔍 <code>${htmlEscape(tag)}</code>: 服务器未暴露任何工具`,
+        );
+        return;
+      }
+      // 标注工具归类: 🖼️ 生图 / 🎬 生视频 / 📡 异步结果查询 / ❓ 其他
+      const indexed = indexMcpServerTools(server, tools);
+      const classify = (name: string): string => {
+        if (indexed.resultTool?.name === name) return "📡";
+        if (indexed.imageTools.some((t) => t.name === name)) return "🖼️";
+        if (indexed.videoTools.some((t) => t.name === name)) return "🎬";
+        return "❓";
+      };
+      const lines = tools.map((t, i) => {
+        const desc = (t.description || "").replace(/\s+/g, " ").slice(0, 80);
+        return `${classify(t.name)} ${i + 1}. <code>${htmlEscape(t.name)}</code>${desc ? `\n   ${htmlEscape(desc)}` : ""}`;
+      });
+      let text = `🔍 <b>${htmlEscape(tag)} 工具列表</b> (${tools.length}):\n\n${lines.join("\n")}`;
+      if (text.length > 3800) text = text.slice(0, 3800) + "…";
+      await this.editMessage(msg, text);
+      return;
+    }
+
+    if (action === "help" || action === "h") {
+      await this.editMessage(
+        msg,
+        `<b>MCP 用法:</b>\n\n` +
+          `<code>${prefixes[0]}ai mcp add tag url key</code> - 添加服务器\n` +
+          `<code>${prefixes[0]}ai mcp del tag</code> - 删除\n` +
+          `<code>${prefixes[0]}ai mcp on|off</code> - 总开关\n` +
+          `<code>${prefixes[0]}ai mcp tools tag</code> - 查看工具列表 (标注归类)\n\n` +
+          `一台服务器可同时提供生图/生视频/结果查询工具。\n` +
+          `开启后 .ai image 遍历全部已添加服务器; ` +
+          `.ai 对话中模型可自动调用生图工具 (生视频仅限 .ai video 命令); ` +
+          `生成类工具返回任务 id 时自动轮询 result 工具直到产出媒体`,
+      );
+      return;
+    }
+
+    throw new UserError(
+      `未知操作 ${htmlEscape(action)}\n使用 ${prefixes[0]}ai mcp help 查看帮助`,
+    );
+  }
+}
+
 class MediaOpFeature extends BaseFeatureHandler {
   readonly name = "生成结果操作";
   readonly command = ""; // 通过 v/r/m 别名在 cmdHandlers 中路由
@@ -6291,23 +7374,14 @@ class MediaOpFeature extends BaseFeatureHandler {
     try {
       const result = await this.aiService.generateImage(prompt, token);
       if (result.images.length === 0) throw new Error("AI 回复为空");
-      const sentMessage = await this.messageUtils.sendImages(
-        msg,
-        result.images,
+      await sendAndRecordMedia(this.messageUtils, this.operationStore, msg, {
+        kind: "image",
+        media: result.images,
         prompt,
-        undefined,
         token,
-        { poweredByTag: result.providerTag, operationHint: getPrefixes()[0] },
-      );
-      if (sentMessage) {
-        this.operationStore.set(Number(sentMessage.id), {
-          kind: "image",
-          providerTag: result.providerTag,
-          model: result.model,
-          prompt,
-          createdAt: Date.now(),
-        });
-      }
+        poweredByTag: result.providerTag,
+        result,
+      });
     } finally {
       this.aiService.releaseToken(token);
     }
@@ -6322,23 +7396,14 @@ class MediaOpFeature extends BaseFeatureHandler {
     try {
       const result = await this.aiService.generateVideo(prompt, [], "auto", token);
       if (result.videos.length === 0) throw new Error("AI 回复为空");
-      const sentMessage = await this.messageUtils.sendVideos(
-        msg,
-        result.videos,
+      await sendAndRecordMedia(this.messageUtils, this.operationStore, msg, {
+        kind: "video",
+        media: result.videos,
         prompt,
-        undefined,
         token,
-        { poweredByTag: result.providerTag, operationHint: getPrefixes()[0] },
-      );
-      if (sentMessage) {
-        this.operationStore.set(Number(sentMessage.id), {
-          kind: "video",
-          providerTag: result.providerTag,
-          model: result.model,
-          prompt,
-          createdAt: Date.now(),
-        });
-      }
+        poweredByTag: result.providerTag,
+        result,
+      });
     } finally {
       this.aiService.releaseToken(token);
     }
@@ -6408,6 +7473,7 @@ class AIPlugin extends Plugin {
 
   private aiService: AIService;
   private httpClient: HttpClient;
+  private mcpClient: McpClient;
   private featureRegistry: FeatureRegistry;
   private questionFeature: QuestionFeature;
   private mediaOpFeature: MediaOpFeature;
@@ -6418,7 +7484,12 @@ class AIPlugin extends Plugin {
     super();
     this.configManagerPromise = ConfigManager.getInstance();
     this.httpClient = new HttpClient(this.configManagerPromise);
-    this.aiService = new AIService(this.configManagerPromise, this.httpClient);
+    this.mcpClient = new McpClient(this.httpClient);
+    this.aiService = new AIService(
+      this.configManagerPromise,
+      this.httpClient,
+      this.mcpClient,
+    );
     this.featureRegistry = new FeatureRegistry();
     this.questionFeature = new QuestionFeature(
       this.aiService,
@@ -6443,6 +7514,7 @@ class AIPlugin extends Plugin {
     this.featureRegistry.register(new ConfigFeature(this.configManagerPromise));
     this.featureRegistry.register(new ModelFeature(this.configManagerPromise));
     this.featureRegistry.register(new PromptFeature(this.configManagerPromise));
+    this.featureRegistry.register(new McpFeature(this.configManagerPromise, this.mcpClient));
     this.featureRegistry.register(
       new CollapseFeature(this.configManagerPromise),
     );
@@ -6475,72 +7547,29 @@ class AIPlugin extends Plugin {
         this.operationStore,
       ),
     );
-    this.featureRegistry.register(
-      new MediaOpFeature(
-        this.aiService,
-        this.configManagerPromise,
-        this.httpClient,
-        this.operationStore,
-      ),
-    );
   }
 
   description = async (): Promise<string> => {
     const mainPrefix = this.getMainPrefix();
+    const p = mainPrefix;
     const config = (await this.configManagerPromise).getConfig();
 
     const baseDescription = `<b>🤖 智能 AI 助手</b>
 
-<b>⚙️ API 配置:</b>
-• <code>${mainPrefix}ai config add tag url key [type]</code> - 添加 API 配置
-• <code>${mainPrefix}ai config del tag</code> - 删除 API 配置
-• <code>${mainPrefix}ai config type tag openai-compatible|openai|gemini|doubao|moonshot|local-cliproxy|muse|fal|zhipu|replicate|kling</code> - 设置 API 类型. 若不设置, 自动按 URL 特征自动识别
-• <code>${mainPrefix}ai config stream tag on|off</code> - 设置 API 流式传输
-• <code>${mainPrefix}ai config responses tag on|off</code> - 设置 chat/search 的 Responses 模式
-• <code>type</code> 可选值: <code>${PROVIDER_TYPE_OPTIONS}</code>
+💬 <code>${p}ai &lt;问题&gt;</code> - 提问 (可回复消息/图片作上下文)
+🔎 <code>${p}ai search &lt;问题&gt;</code> - 联网搜索
+🖼️ 生图 → <code>${p}ai image help</code>
+🎬 生视频 → <code>${p}ai video help</code>
+🔁 回复生成结果: <code>${p}ai v [描述]</code> 变体 | <code>${p}ai r</code> 重生成 | <code>${p}ai m &lt;要求&gt;</code> 修改
+🔌 MCP 服务器 → <code>${p}ai mcp help</code>
+⚙️ API 配置 → <code>${p}ai config help</code>
+🧠 模型设置 → <code>${p}ai model help</code>
+✍️ 系统提示词 → <code>${p}ai prompt help</code>
+📰 Telegraph → <code>${p}ai telegraph help</code>
+🧩 <code>${p}ai collapse on|off</code> - 消息折叠
+⏱️ <code>${p}ai timeout 秒</code> - 请求超时 (10-600)
 
-<b>🧠 模型设置:</b>
-• <code>${mainPrefix}ai model chat tag model-path</code> - 设置聊天模型
-• <code>${mainPrefix}ai model search tag model-path</code> - 设置搜索模型
-• <code>${mainPrefix}ai model image tag model-path</code> - 设置图片模型
-• <code>${mainPrefix}ai model video tag model-path</code> - 设置视频模型
-
-<b>💬 提问:</b>
-• <code>${mainPrefix}ai input</code> - 向 AI 发起提问
-• <code>${mainPrefix}ai search input</code> - 联网搜索并回答
-• <code>${mainPrefix}ai image [--n 4] [--ar 16:9] [--s 2k] prompt</code> - 生图 (张数/比例/尺寸)
-• <code>${mainPrefix}ai image 4 prompt</code> - 数字开头简写 = 张数
-• <code>${mainPrefix}ai video prompt</code> - 文生/参考图生成视频
-• <code>${mainPrefix}ai video first prompt</code> - 首帧生成视频
-• <code>${mainPrefix}ai video firstlast prompt</code> - 首尾帧生成视频
-
-<b>🔁 生成结果操作</b> (回复生成结果):
-• <code>${mainPrefix}ai v [变化描述]</code> - 生成变体
-• <code>${mainPrefix}ai r</code> - 原样重生成
-• <code>${mainPrefix}ai m &lt;修改要求&gt;</code> - 基于原图追加修改 (仅图片)
-
-<b>✍️ 提示词:</b>
-• <code>${mainPrefix}ai prompt set input</code> - 设置提示词
-• <code>${mainPrefix}ai prompt del</code> - 删除提示词
-
-<b>🧩 消息设置:</b>
-• <code>${mainPrefix}ai image preview on|off</code> - 开/关图片预览
-• <code>${mainPrefix}ai video preview on|off</code> - 开/关视频预览
-• <code>${mainPrefix}ai video audio on|off</code> - 开/关视频音频
-• <code>${mainPrefix}ai collapse on|off</code> - 开/关消息折叠
-• <code>${mainPrefix}ai video duration sec</code> - 视频输出时长
-• <code>${mainPrefix}ai timeout sec</code> - 设置超时时间
-
-<b>📰 Telegraph:</b>
-• <code>${mainPrefix}ai telegraph on</code> - 开启 Telegraph
-• <code>${mainPrefix}ai telegraph off</code> - 关闭 Telegraph
-• <code>${mainPrefix}ai telegraph limit integer</code> - 设置容量
-• <code>${mainPrefix}ai telegraph del number/all</code> - 删除记录
-
-<b>📌 使用说明:</b>
-• 不携带参数可进行查询
-• 回复消息可进行补充提问
-`;
+📌 多数设置命令不带参数可查询当前状态; 各模块详细用法见对应 help`;
     if (!config.collapse) return baseDescription;
     return `<blockquote expandable>${baseDescription}</blockquote>`;
   };
@@ -6555,7 +7584,7 @@ class AIPlugin extends Plugin {
         const args = getMessageText(msg).trim().split(/\s+/).slice(1);
 
         if (args.length === 0) {
-          await this.questionFeature.askFromReply(msg, trigger);
+          await this.questionFeature.askFromReply(msg);
           return;
         }
 
