@@ -218,7 +218,8 @@ const CRYPTO_CURRENCIES: Record<string, { symbol: string, name: string, aliases?
   'hbar': { symbol: 'HBAR', name: 'Hedera', aliases: ['hedera-hashgraph'] },
   'ldo': { symbol: 'LDO', name: 'Lido DAO', aliases: ['lido-dao'] },
   'crv': { symbol: 'CRV', name: 'Curve DAO Token', aliases: ['curve-dao-token'] },
-  'arb': { symbol: 'ARB', name: 'Arbitrum', aliases: ['arbitrum'] }
+  'arb': { symbol: 'ARB', name: 'Arbitrum', aliases: ['arbitrum'] },
+  'xno': { symbol: 'XNO', name: 'Nano', aliases: ['nano'] }
 };
 
 // HTML转义工具
