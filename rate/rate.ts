@@ -218,7 +218,8 @@ const CRYPTO_CURRENCIES: Record<string, { symbol: string, name: string, aliases?
   'hbar': { symbol: 'HBAR', name: 'Hedera', aliases: ['hedera-hashgraph'] },
   'ldo': { symbol: 'LDO', name: 'Lido DAO', aliases: ['lido-dao'] },
   'crv': { symbol: 'CRV', name: 'Curve DAO Token', aliases: ['curve-dao-token'] },
-  'arb': { symbol: 'ARB', name: 'Arbitrum', aliases: ['arbitrum'] }
+  'arb': { symbol: 'ARB', name: 'Arbitrum', aliases: ['arbitrum'] },
+  'xno': { symbol: 'XNO', name: 'Nano', aliases: ['nano'] }
 };
 
 // HTML转义工具
@@ -334,10 +335,13 @@ class RatePlugin extends Plugin {
   // (新) 获取币安价格
   private async fetchBinancePrice(symbol: string): Promise<number> {
     try {
-      const url = `https://api.binance.com/api/v3/ticker/price?symbol=${symbol.toUpperCase()}`;
+      // 24hr ticker (same request weight as ticker/price) also carries the order book's best bid/ask:
+      // a pair Binance has halted (status BREAK, e.g. XNOBTC) still answers with its last price
+      // but with bid and ask both 0, so treat it as not found and let the USDT bridge price it.
+      const url = `https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol.toUpperCase()}`;
       const { data } = await axios.get(url, { timeout: 5000 });
-      if (data && data.price) {
-        return parseFloat(data.price);
+      if (data && data.lastPrice && (parseFloat(data.bidPrice) > 0 || parseFloat(data.askPrice) > 0)) {
+        return parseFloat(data.lastPrice);
       }
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 400) {
