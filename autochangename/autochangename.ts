@@ -6,6 +6,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets } from "@utils/pathHelpers";
 import { Api } from "teleproto";
 import { openStore, type Store } from "@utils/lowdbStore";
+import { npm_install } from "@utils/npm_install";
 import { cronManager } from "@utils/cronManager";
 import * as path from "path";
 
@@ -652,6 +653,7 @@ class NameManager {
     if (quickMap[normalized]) return quickMap[normalized];
 
     try {
+      npm_install("@vitalets/google-translate-api");
       const translateModule = await import("@vitalets/google-translate-api");
       const translate = translateModule.translate || translateModule.default;
       if (typeof translate !== "function") return normalized;

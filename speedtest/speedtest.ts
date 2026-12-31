@@ -1,4 +1,5 @@
 import { openStore, type Store } from "@utils/lowdbStore";
+import { npm_install } from "@utils/npm_install";
 /**
  * SpeedNext plugin for TeleBox - Network Speed Test
  * Converted from PagerMaid-Modify speednext.py
@@ -295,6 +296,7 @@ async function downloadCli(): Promise<void> {
     } else if (platform === "win32") {
       // Windows 需要解压 zip 文件
       console.log(`Extracting zip file: ${tempFile}`);
+      npm_install("adm-zip");
       const AdmZip = require("adm-zip");
       const zip = new AdmZip(tempFile);
       zip.extractAllTo(ASSETS_DIR, true);

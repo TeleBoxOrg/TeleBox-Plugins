@@ -1,6 +1,7 @@
 import { Plugin } from "@utils/pluginBase";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
+import { npm_install } from "@utils/npm_install";
 import { Api } from "teleproto";
 
 import { htmlEscape } from "@utils/htmlEscape";
@@ -381,6 +382,7 @@ class WeatherPlugin extends Plugin {
       console.log(`[weather] 正在翻译中文地名: ${cityName}`);
       
       // 动态导入翻译库
+      npm_install("@vitalets/google-translate-api");
       const translateModule = await import("@vitalets/google-translate-api");
       const translate = translateModule.translate || translateModule.default;
       
