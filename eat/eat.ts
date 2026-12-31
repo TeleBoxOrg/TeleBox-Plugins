@@ -1,7 +1,11 @@
 import * as path from "path";
 import { openStore, type Store } from "@utils/lowdbStore";
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
-import sharp from "sharp";
+let _sharp: any;
+const sharp = (...args: any[]) => {
+  if (!_sharp) _sharp = require("sharp");
+  return _sharp(...args);
+};
 import axios from "axios";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads";
@@ -138,7 +142,7 @@ async function getAssetBuffer(url: string): Promise<Buffer> {
 async function iconMaskedFor(params: {
   role: RoleConfig;
   avatar: Buffer;
-}): Promise<sharp.OverlayOptions> {
+}): Promise<import("sharp").OverlayOptions> {
   const { role, avatar } = params;
 
   const maskBuffer = await getAssetBuffer(role.mask);
@@ -299,7 +303,7 @@ async function compositeWithEntryConfig(parmas: {
 
   const baseBuffer = await getAssetBuffer(entry.url);
 
-  let composite: sharp.OverlayOptions[] = [];
+  let composite: import("sharp").OverlayOptions[] = [];
   if (entry.you) {
     const iconMasked = await iconMaskedFor({
       role: entry.you,

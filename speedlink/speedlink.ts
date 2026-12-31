@@ -7,7 +7,11 @@ import * as path from "path";
 import * as fs from "fs";
 import axios from "axios";
 import * as crypto from "crypto";
-import sharp from "sharp";
+let _sharp: any;
+const sharp = (...args: any[]) => {
+  if (!_sharp) _sharp = require("sharp");
+  return _sharp(...args);
+};
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 import { htmlEscape } from "@utils/htmlEscape";
 

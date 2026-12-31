@@ -2,7 +2,11 @@ import { Plugin } from "@utils/pluginBase";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { Api } from "teleproto";
 import axios from "axios";
-import sharp from "sharp";
+let _sharp: any;
+const sharp = (...args: any[]) => {
+  if (!_sharp) _sharp = require("sharp");
+  return _sharp(...args);
+};
 import * as fs from "fs";
 import * as path from "path";
 import { createDirectoryInTemp } from "@utils/pathHelpers";

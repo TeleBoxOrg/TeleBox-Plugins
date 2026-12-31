@@ -18,7 +18,11 @@ import path from "path";
 import { exec } from "child_process";
 import { promisify } from "util";
 import axios from "axios";
-import sharp from "sharp";
+let _sharp: any;
+const sharp = (...args: any[]) => {
+  if (!_sharp) _sharp = require("sharp");
+  return _sharp(...args);
+};
 import { getPrefixes } from "@utils/pluginManager";
 
 import { htmlEscape } from "@utils/htmlEscape";
