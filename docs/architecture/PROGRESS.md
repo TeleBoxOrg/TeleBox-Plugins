@@ -10,3 +10,8 @@ Baseline commit: `5858a54`.
 
 - Audited against core `TeleBoxOrg/TeleBox` and sibling edition plugin repo.
 - Added `docs/architecture/{README,DECISIONS,TASK_POOL,PROGRESS}.md`.
+
+## Round 1 — Architecture entropy reduction (governance campaign)
+- Branch `refactor/arch-governance` pushed to origin; PR: https://github.com/TeleBoxOrg/TeleBox-Plugins/pull/278
+- Commits: docs architecture map/ADRs/task pool; `chore(ci)` catalog validators + CI typecheck job (mirrors Classic edition, targets `TeleBoxOrg/TeleBox-Next`).
+- Metrics: 127 catalog plugins; validators pass; README in sync; CI typecheck job runs `TeleBox-Next` core on GitHub Actions on push/PR.
