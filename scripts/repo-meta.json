@@ -1,0 +1,6 @@
+{
+  "repo": "TeleBox-Plugins",
+  "coreRepo": "TeleBoxOrg/TeleBox",
+  "edition": "classic",
+  "extraUnlistedDirs": ["codeInterceptor"]
+}
