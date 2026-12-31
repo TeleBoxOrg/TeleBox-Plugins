@@ -3,7 +3,11 @@ import { getGlobalClient } from "@utils/runtimeManager";
 import { getPrefixes } from "@utils/pluginManager";
 import { createDirectoryInAssets, createDirectoryInTemp } from "@utils/pathHelpers";
 import { Api } from "teleproto";
-import sharp from "sharp";
+let _sharp: any;
+const sharp = (...args: any[]) => {
+  if (!_sharp) _sharp = require("sharp");
+  return _sharp(...args);
+};
 import * as fs from "fs";
 import * as path from "path";
 import { openStore, type Store } from "@utils/lowdbStore";

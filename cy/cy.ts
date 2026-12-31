@@ -5,9 +5,21 @@ import { getGlobalClient } from "@utils/runtimeManager";
 import { safeGetMessages } from "@utils/safeGetMessages";
 import { Api } from "teleproto";
 import { CustomFile } from "teleproto/client/uploads";
-import { createCanvas, registerFont } from "canvas";
 import fs from "fs";
 import path from "path";
+
+let _canvas: typeof import("canvas") | undefined;
+function getCanvas(): typeof import("canvas") {
+  return (_canvas ||= require("canvas"));
+}
+const createCanvas = (
+  ...args: Parameters<typeof import("canvas").createCanvas>
+): ReturnType<typeof import("canvas").createCanvas> =>
+  getCanvas().createCanvas(...args);
+const registerFont = (
+  ...args: Parameters<typeof import("canvas").registerFont>
+): ReturnType<typeof import("canvas").registerFont> =>
+  getCanvas().registerFont(...args);
 
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0] || ".";

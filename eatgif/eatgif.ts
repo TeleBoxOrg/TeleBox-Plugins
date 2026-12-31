@@ -1,5 +1,9 @@
 import { Plugin , type PanelSettingsAdapter, type PanelSettingField } from "@utils/pluginBase";
-import sharp from "sharp";
+let _sharp: any;
+const sharp = (...args: any[]) => {
+  if (!_sharp) _sharp = require("sharp");
+  return _sharp(...args);
+};
 import axios from "axios";
 import {
   createDirectoryInAssets,
@@ -327,7 +331,7 @@ class EatGifPlugin extends Plugin {
 
     const mainCanvas = await assetBufferFor(entry.url);
 
-    let composite: sharp.OverlayOptions[] = [];
+    let composite: import("sharp").OverlayOptions[] = [];
     if (entry.you) {
       const iconMasked = await this.iconMaskedFor(entry.you, youAvatarBuffer);
       composite.push(iconMasked);
@@ -351,7 +355,7 @@ class EatGifPlugin extends Plugin {
   private async iconMaskedFor(
     role: RoleConfig,
     avatar: Buffer
-  ): Promise<sharp.OverlayOptions> {
+  ): Promise<import("sharp").OverlayOptions> {
     const maskBuffer = await assetBufferFor(role.mask);
     const { width: maskWidth, height: maskHeight } = await sharp(
       maskBuffer

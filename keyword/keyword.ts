@@ -30,7 +30,7 @@ interface KeywordTaskData {
   source_delay_delete: number;
 }
 
-class KeywordTask {
+export class KeywordTask {
   task_id?: number;
   cid: number;
   key: string;
@@ -46,6 +46,13 @@ class KeywordTask {
   restrict: number;
   delay_delete: number;
   source_delay_delete: number;
+
+  private _rxCacheKey: string = "";
+  private _rxCacheCase: boolean = false;
+  private _rxCache: RegExp | null = null;
+  private _rxCacheBuilt: boolean = false;
+  private _lowerKeyCache: string = "";
+  private _lowerKeyFor: string | null = null;
 
   constructor(data: KeywordTaskData) {
     this.task_id = data.task_id;
@@ -111,17 +118,30 @@ class KeywordTask {
     let key = this.key;
 
     if (this.regexp) {
-      try {
-        const regex = new RegExp(key, this.case ? "g" : "gi");
-        return regex.test(messageText);
-      } catch {
-        return false;
+      if (
+        !this._rxCacheBuilt ||
+        this._rxCacheKey !== key ||
+        this._rxCacheCase !== this.case
+      ) {
+        this._rxCacheKey = key;
+        this._rxCacheCase = this.case;
+        this._rxCacheBuilt = true;
+        try {
+          this._rxCache = new RegExp(key, this.case ? "" : "i");
+        } catch {
+          this._rxCache = null;
+        }
       }
+      return this._rxCache ? this._rxCache.test(messageText) : false;
     }
 
     if (!this.case) {
       messageText = messageText.toLowerCase();
-      key = key.toLowerCase();
+      if (this._lowerKeyFor !== key) {
+        this._lowerKeyFor = key;
+        this._lowerKeyCache = key.toLowerCase();
+      }
+      key = this._lowerKeyCache;
     }
 
     if (this.include && messageText.includes(key)) {

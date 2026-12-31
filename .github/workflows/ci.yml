@@ -71,3 +71,8 @@ jobs:
       - name: Typecheck staged plugins against core
         working-directory: core
         run: npx tsc --noEmit
+      - name: Test plugin lazy imports and keyword regex cache
+        working-directory: core
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: node scripts/run-tsx.cjs --test ${{ github.workspace }}/plugins-repo/scripts/plugin-perf.test.cjs

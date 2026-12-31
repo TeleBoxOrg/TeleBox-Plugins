@@ -7,7 +7,10 @@
 
 //@ts-nocheck
 import axios from "axios";
-import * as cheerio from "cheerio";
+let _cheerio: typeof import("cheerio") | undefined;
+function getCheerio(): typeof import("cheerio") {
+  return (_cheerio ||= require("cheerio"));
+}
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -104,7 +107,7 @@ async function searchByCode(code: string): Promise<MovieItem[]> {
   });
 
   // 解析 HTML 响应
-  const $ = cheerio.load(data);
+  const $ = getCheerio().load(data);
   
   // 提取搜索结果
   return $(".movie-list .item").toArray().map((el) => {
@@ -137,7 +140,7 @@ async function fetchDetail(url: string): Promise<MovieDetail> {
   });
 
   // 解析 HTML
-  const $ = cheerio.load(html);
+  const $ = getCheerio().load(html);
   
   // 定义解析工具函数
   const getPanelValue = (label: string) =>

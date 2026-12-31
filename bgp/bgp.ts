@@ -2,11 +2,18 @@ import { Plugin } from "@utils/pluginBase";
 import { getGlobalClient } from "@utils/runtimeManager";
 import { Api } from "teleproto";
 import axios from "axios";
-import sharp from "sharp";
+let _sharp: any;
+const sharp = (...args: any[]) => {
+  if (!_sharp) _sharp = require("sharp");
+  return _sharp(...args);
+};
 import * as fs from "fs";
 import * as path from "path";
 import { createDirectoryInTemp } from "@utils/pathHelpers";
-import * as cheerio from "cheerio";
+let _cheerio: typeof import("cheerio") | undefined;
+function getCheerio(): typeof import("cheerio") {
+  return (_cheerio ||= require("cheerio"));
+}
 
 import { htmlEscape } from "@utils/htmlEscape";
 
@@ -196,7 +203,7 @@ function extractDNSData(html: string): {
     const domainRecords: Array<{ ip: string; domain: string; topLevelDomain: string }> = [];
 
     try {
-        const $ = cheerio.load(html);
+        const $ = getCheerio().load(html);
         const allText = $.text();
 
         const ipDomainPattern =
