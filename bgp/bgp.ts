@@ -10,7 +10,10 @@ const sharp = (...args: any[]) => {
 import * as fs from "fs";
 import * as path from "path";
 import { createDirectoryInTemp } from "@utils/pathHelpers";
-import * as cheerio from "cheerio";
+let _cheerio: typeof import("cheerio") | undefined;
+function getCheerio(): typeof import("cheerio") {
+  return (_cheerio ||= require("cheerio"));
+}
 
 import { htmlEscape } from "@utils/htmlEscape";
 
@@ -200,7 +203,7 @@ function extractDNSData(html: string): {
     const domainRecords: Array<{ ip: string; domain: string; topLevelDomain: string }> = [];
 
     try {
-        const $ = cheerio.load(html);
+        const $ = getCheerio().load(html);
         const allText = $.text();
 
         const ipDomainPattern =
