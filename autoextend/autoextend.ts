@@ -21,7 +21,7 @@ const GIVE_UP_AFTER_MS = 3 * 24 * 3600_000; // 关机后 3 天还没点上就停
 
 // __PURE_START__
 // 纯函数（无类型标注，方便本地抽取测试）
-function parseShanghaiDateTime(text) {
+function parseShanghaiDateTime(text: string | undefined): number | null {
   const m = /(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(text || "");
   if (!m) return null;
   const ts =
@@ -29,7 +29,7 @@ function parseShanghaiDateTime(text) {
   return Number.isFinite(ts) ? ts : null;
 }
 
-function parseShutdownDateTime(text) {
+function parseShutdownDateTime(text: string | undefined): number | null {
   const t = text || "";
   const idx = t.lastIndexOf("已延长");
   // 已延长消息里同时有原到期时间和新关机时间，要取“已延长”后面的那个
@@ -37,19 +37,28 @@ function parseShutdownDateTime(text) {
   return parseShanghaiDateTime(t);
 }
 
-function decideClickAt(shutdownAt, now, leadMs) {
+function decideClickAt(
+  shutdownAt: number | null,
+  now: number,
+  leadMs: number,
+): number {
   if (!shutdownAt) return now;
   const at = shutdownAt - leadMs;
   return at > now ? at : now;
 }
 
-function nextScheduleAfterSuccess(clickAt, replyText, extendMs, leadMs) {
+function nextScheduleAfterSuccess(
+  clickAt: number,
+  replyText: string,
+  extendMs: number,
+  leadMs: number,
+): { shutdownAt: number; nextClickAt: number } {
   const parsed = parseShutdownDateTime(replyText);
   const shutdownAt = parsed && parsed > clickAt ? parsed : clickAt + extendMs;
   return { shutdownAt, nextClickAt: shutdownAt - leadMs };
 }
 
-function formatShanghai(ts) {
+function formatShanghai(ts: number | null | undefined): string {
   if (!ts) return "未知";
   return new Date(ts).toLocaleString("zh-CN", {
     timeZone: "Asia/Shanghai",
