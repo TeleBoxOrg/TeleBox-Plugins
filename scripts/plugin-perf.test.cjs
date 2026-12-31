@@ -299,3 +299,124 @@ console.log('keywordCheckOpsPerSec=' + Math.round(checks / elapsedSec) + ' match
   assert.equal(res.status, 0, `keyword test child failed:\n${res.stdout}\n${res.stderr}`);
   process.stdout.write(res.stdout);
 });
+
+function parseBenchJson(stdout) {
+  const clean = (stdout || '').replace(/\x1b\[[0-9;]*m/g, '');
+  const marker = 'BENCH_JSON:';
+  const idx = clean.lastIndexOf(marker);
+  assert.ok(idx !== -1, `child output missing BENCH_JSON marker:\n${stdout}`);
+  const jsonStart = idx + marker.length;
+  const jsonEnd = clean.lastIndexOf('}');
+  assert.ok(jsonEnd >= jsonStart, `child output malformed BENCH_JSON payload:\n${stdout}`);
+  return JSON.parse(clean.slice(jsonStart, jsonEnd + 1));
+}
+
+test('convert and yt-dlp lazy-load opencc converter without module-load cost', () => {
+  const convertPath = path.join(REPO_ROOT, 'convert', 'convert.ts');
+  const ytdlpPath = path.join(REPO_ROOT, 'yt-dlp', 'yt-dlp.ts');
+
+  // Child 1: mock opencc-js via Module._load to count Converter constructions.
+  const mockBody = `{
+const Module = require('node:module');
+const origLoad = Module._load;
+let converterCalls = 0;
+let fakeConvertCalls = 0;
+const fakeConverter = (text) => { fakeConvertCalls++; return 'MOCK:' + text; };
+Module._load = function (request, parent, isMain) {
+  if (request === 'opencc-js') {
+    return { Converter: () => { converterCalls++; return fakeConverter; } };
+  }
+  return origLoad.call(this, request, parent, isMain);
+};
+require(${JSON.stringify(convertPath)});
+require(${JSON.stringify(ytdlpPath)});
+const afterLoad = {
+  converterCalls,
+  openccLoadedInRequireCache: Object.keys(require.cache).some((p) => p.includes('opencc-js')),
+};
+const cMod = require(${JSON.stringify(convertPath)});
+const yMod = require(${JSON.stringify(ytdlpPath)});
+const out1 = typeof cMod.toSimplified === 'function' ? cMod.toSimplified('繁體') : null;
+const callsAfterFirst = converterCalls;
+const out2 = typeof yMod.toSimplified === 'function' ? yMod.toSimplified('中文') : null;
+const callsAfterSecond = converterCalls;
+const result = {
+  afterLoad,
+  out1,
+  out2,
+  fakeConvertCalls,
+  sharedAfterFirst: callsAfterFirst === 1,
+  sharedAfterSecond: callsAfterSecond === 1,
+};
+require('node:fs').writeSync(1, 'BENCH_JSON:' + JSON.stringify(result));
+process.exit(0);
+}`;
+  const res1 = runChild('opencc-mock', mockBody);
+  assert.equal(res1.status, 0, `opencc mock child failed:\n${res1.stdout}\n${res1.stderr}`);
+  const info1 = parseBenchJson(res1.stdout);
+  assert.equal(info1.afterLoad.converterCalls, 0, 'module load constructed OpenCC Converter');
+  assert.equal(info1.afterLoad.openccLoadedInRequireCache, false, 'module load loaded opencc-js');
+  assert.equal(info1.out1, 'MOCK:繁體');
+  assert.equal(info1.out2, 'MOCK:中文');
+  assert.equal(info1.fakeConvertCalls, 2);
+  assert.equal(info1.sharedAfterFirst, true, 'first toSimplified call should construct converter once');
+  assert.equal(info1.sharedAfterSecond, true, 'second plugin should reuse shared global converter');
+
+  // Child 2: real opencc-js, byte-identical descriptions + parity + lazy cache check.
+  const realBody = `
+const crypto = require('node:crypto');
+if (global.gc) global.gc();
+const rssBefore = process.memoryUsage().rss;
+const t0 = performance.now();
+const cMod = require(${JSON.stringify(convertPath)});
+const yMod = require(${JSON.stringify(ytdlpPath)});
+const loadMs = performance.now() - t0;
+if (global.gc) global.gc();
+const rssDeltaMb = (process.memoryUsage().rss - rssBefore) / (1024 * 1024);
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const openccInCacheAfterLoad = Object.keys(require.cache).some((p) => p.includes('opencc-js'));
+const hasConverterBefore = !!globalThis[Symbol.for('telebox.opencc.tw2cn.converter')];
+const convertSha = sha(cMod.default.description);
+const ytdlpSha = sha(yMod.default.description);
+const sample = '繁體中文測試';
+const converted = cMod.toSimplified(sample);
+const hasConverterAfter = !!globalThis[Symbol.for('telebox.opencc.tw2cn.converter')];
+const expected = require('opencc-js').Converter({ from: 'tw', to: 'cn' })(sample);
+const convertedAgain = yMod.toSimplified('中文轉簡體');
+const result = {
+  convertSha,
+  ytdlpSha,
+  openccInCacheAfterLoad,
+  hasConverterBefore,
+  hasConverterAfter,
+  converted,
+  expected,
+  convertedAgain,
+  loadMs: Math.round(loadMs * 100) / 100,
+  rssDeltaMb: Math.round(rssDeltaMb * 100) / 100,
+};
+require('node:fs').writeSync(1, 'BENCH_JSON:' + JSON.stringify(result));
+process.exit(0);
+`;
+  const res2 = runChild('opencc-real', realBody);
+  assert.equal(res2.status, 0, `opencc real child failed:\n${res2.stdout}\n${res2.stderr}`);
+  const info2 = parseBenchJson(res2.stdout);
+  console.log(
+    `[opencc-lazy] loadMs=${info2.loadMs} rssDeltaMb=${info2.rssDeltaMb} openccInCacheAfterLoad=${info2.openccInCacheAfterLoad}`,
+  );
+  assert.equal(info2.openccInCacheAfterLoad, false, 'real opencc-js should not be loaded at plugin require time');
+  assert.equal(info2.hasConverterBefore, false, 'no shared converter should exist before first toSimplified call');
+  assert.equal(
+    info2.convertSha,
+    '97b26bff97af0542a48468e9b6b076b0abb67f2e4347fed026730b40764da25b',
+    'convert default.description sha256 mismatch',
+  );
+  assert.equal(
+    info2.ytdlpSha,
+    'dcc184ae4813146413915bcaf321d8bedc7d53520d4136c779c34918a2fce081',
+    'yt-dlp default.description sha256 mismatch',
+  );
+  assert.equal(info2.converted, info2.expected, 'dynamic toSimplified output must match real OpenCC');
+  assert.equal(info2.hasConverterAfter, true, 'converter should be cached after first toSimplified call');
+  assert.equal(info2.convertedAgain, '中文转简体', 'cached converter works on subsequent calls');
+});

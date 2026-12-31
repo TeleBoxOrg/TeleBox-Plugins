@@ -8,7 +8,6 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import axios from "axios";
 import Database from "better-sqlite3";
-import { Converter } from "opencc-js";
 import { safeGetReplyMessage } from "@utils/safeGetMessages";
 
 import { htmlEscape } from "@utils/htmlEscape";
@@ -18,7 +17,12 @@ const execFileAsync = promisify(execFile);
 // --- Basic Setup ---
 const prefixes = getPrefixes();
 const mainPrefix = prefixes[0] || ".";
-const toSimplified = Converter({ from: "tw", to: "cn" });
+const OPENCC_KEY = Symbol.for("telebox.opencc.tw2cn.converter");
+export function toSimplified(text: string): string {
+  const g = globalThis as any;
+  if (!g[OPENCC_KEY]) g[OPENCC_KEY] = require("opencc-js").Converter({ from: "tw", to: "cn" });
+  return g[OPENCC_KEY](text);
+}
 
 // --- Gemini AI Configuration & Client ---
 const dbDir = path.join(process.cwd(), "assets", "convert");
@@ -92,13 +96,7 @@ class GeminiClient {
         const model = "gemini-1.5-flash-latest";
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
         
-        const systemPrompt = toSimplified(`You are a music information expert. Return information in the following format ONLY, without any other text:
-
-歌曲名: [Song Title]
-歌手: [Artist Name]
-专辑: [Album Name]
-
-If info is unknown, use "未知".`);
+        const systemPrompt = "You are a music information expert. Return information in the following format ONLY, without any other text:\n\n歌曲名: [Song Title]\n歌手: [Artist Name]\n专辑: [Album Name]\n\nIf info is unknown, use \"未知\".";
         
         const userPrompt = toSimplified(`Find precise info for this song: '${query}'. Correct typos and find the most famous version. If not found, use user's query '${query}' as the song title.`);
 
@@ -254,7 +252,7 @@ class VideoConverter {
 // --- Plugin Definition ---
 const converter = new VideoConverter();
 
-const help_text = toSimplified(`🎬 <b>视频转音频 AI 助手</b>
+const help_text = `🎬 <b>视频转音频 AI 助手</b>
 
 <b>✅ 功能:</b>
  • <b>AI 智能识别:</b> 使用 <code>u</code> 参数，AI 将自动查找最匹配的歌曲元数据和封面。
@@ -280,7 +278,7 @@ const help_text = toSimplified(`🎬 <b>视频转音频 AI 助手</b>
 
  • <b>其他命令:</b>
    <code>${mainPrefix}convert clear</code> (清理临时文件)
-   `);
+   `;
 
 class ConvertPlugin extends Plugin {
   cleanup(): void {
