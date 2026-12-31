@@ -1,4 +1,5 @@
 import { execFile } from "child_process";
+import { Api } from "teleproto";
 import { Plugin, type PluginRuntimeContext } from "@utils/pluginBase";
 import type { GenerationContext } from "@utils/generationContext";
 import { tryGetCurrentGenerationContext } from "@utils/runtimeManager";
@@ -98,7 +99,7 @@ function runOwnedExec(command: string, lifecycle: GenerationContext): Promise<Ex
   );
 }
 
-async function handleExec(params: { msg: any; command: string; lifecycle: GenerationContext }) {
+async function handleExec(params: { msg: Api.Message; command: string; lifecycle: GenerationContext }) {
   const { msg, command, lifecycle } = params;
 
   const start = Date.now();
@@ -193,10 +194,10 @@ class ExecPlugin extends Plugin {
   }
 
   description: string = `运行命令`;
-  cmdHandlers: Record<string, (msg: any) => Promise<void>> = {
+  cmdHandlers: Record<string, (msg: Api.Message) => Promise<void>> = {
     exec: async (msg) => {
       const lifecycle = this.resolveLifecycle();
-      const command = msg.text.slice(1).replace(/^\S+\s+/, "");
+      const command = msg.message.slice(1).replace(/^\S+\s+/, "");
       await handleExec({ msg, command, lifecycle });
     },
   };

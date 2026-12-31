@@ -192,7 +192,7 @@
     "desc": "检查Epic Games喜加一优惠"
   },
   "exec": {
-    "url": "https://github.com/TeleBoxOrg/TeleBox_Plugins/blob/main/exec/exec.ts?raw=true",
+    "url": "https://github.com/TeleBoxOrg/TeleBox-Plugins/blob/main/exec/exec.ts?raw=true",
     "desc": "运行命令"
   },
   "fadian": {

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Validate plugin catalog
+        run: node scripts/validate-plugins.cjs
+
+      - name: Check plugin architecture
+        run: node scripts/check-plugin-arch.cjs
+
+      - name: Run architecture guard tests
+        run: node --test scripts/plugin-arch.test.cjs
+
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout plugin repository
+        uses: actions/checkout@v7
+        with:
+          path: plugins-repo
+
+      - name: Checkout TeleBox core
+        uses: actions/checkout@v7
+        with:
+          repository: TeleBoxOrg/TeleBox
+          path: core
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: core/package-lock.json
+
+      - name: Install core dependencies
+        working-directory: core
+        run: npm ci
+
+      - name: Stage catalog plugins into core
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const plugins = JSON.parse(fs.readFileSync('plugins-repo/plugins.json', 'utf8'));
+          const targetDir = path.join('core', 'plugins');
+          fs.mkdirSync(targetDir, { recursive: true });
+          for (const key of Object.keys(plugins)) {
+            const src = path.join('plugins-repo', key, `${key}.ts`);
+            const dest = path.join(targetDir, `${key}.ts`);
+            fs.copyFileSync(src, dest);
+          }
+          console.log(`Staged ${Object.keys(plugins).length} catalog plugins into core/plugins`);
+          EOF
+
+      - name: Typecheck staged plugins against core
+        working-directory: core
+        run: npx tsc --noEmit

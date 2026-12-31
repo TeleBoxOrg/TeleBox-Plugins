@@ -8,6 +8,7 @@ import { getPrefixes } from "@utils/pluginManager";
 import { Api } from "teleproto";
 import axios from "axios";
 import { openStore, type Store } from "@utils/lowdbStore";
+import { npm_install } from "@utils/npm_install";
 import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
@@ -719,6 +720,7 @@ function buildVoiceCaption(originalText: string): string {
 async function translateMulti(text: string): Promise<{ sourceLang: string; items: Array<{ lang: string; text: string }> }> {
     let translate: any;
     try {
+        npm_install("@vitalets/google-translate-api");
         const mod: any = await import("@vitalets/google-translate-api");
         translate = mod.translate || mod.default;
         if (typeof translate !== "function") return { sourceLang: "", items: [] };
