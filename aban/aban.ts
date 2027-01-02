@@ -145,6 +145,71 @@ class CacheManager {
   }
 }
 
+// ==================== 按天预检缓存 ====================
+type PrecheckEntry = {
+  ok: boolean;
+  reason?: string;
+  date: string; // "YYYY-MM-DD"
+};
+
+type PrecheckData = {
+  groups: Record<string, PrecheckEntry>;
+};
+
+const PRECHECK_DB_NAME = "aban_precheck_cache.json";
+
+class PrecheckCache {
+  private db: Store<PrecheckData> | null = null;
+  private static instance: PrecheckCache;
+  private initPromise: Promise<void>;
+
+  private constructor() {
+    this.initPromise = this.initDb();
+  }
+
+  static getInstance(): PrecheckCache {
+    if (!this.instance) {
+      this.instance = new PrecheckCache();
+    }
+    return this.instance;
+  }
+
+  private async initDb(): Promise<void> {
+    const dbPath = path.join(
+      createDirectoryInAssets("aban"),
+      PRECHECK_DB_NAME
+    );
+    this.db = await openStore<PrecheckData>(dbPath, { groups: {} });
+    await this.db.read();
+    if (!this.db.data) {
+      this.db.data = { groups: {} };
+      await this.db.write();
+    }
+  }
+
+  private today(): string {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  async get(groupId: number): Promise<PrecheckEntry | null> {
+    await this.initPromise;
+    if (!this.db) return null;
+    const entry = this.db.data.groups[String(groupId)];
+    if (!entry) return null;
+    // 跨天过期：日期不匹配则视为无记录，下次会重新预检
+    if (entry.date !== this.today()) return null;
+    return entry;
+  }
+
+  async set(groupId: number, entry: Omit<PrecheckEntry, 'date'>): Promise<void> {
+    await this.initPromise;
+    if (!this.db) return;
+    this.db.data.groups[String(groupId)] = { ...entry, date: this.today() };
+    await this.db.write();
+  }
+}
+
 // ==================== 用户解析器 ====================
 type ResolvedTarget = {
   user: any;
@@ -1387,6 +1452,24 @@ class BanManager {
   }
 }
 
+/**
+ * 按天粒度的 bot 封禁能力预检。
+ * 今日有缓存则直接返回，不发 RPC；否则调用 botCanBan 并将结果写入缓存。
+ */
+async function getExecutablePrecheck(
+  client: TelegramClient,
+  me: Api.User,
+  group: ManagedGroup
+): Promise<{ ok: boolean; reason?: string }> {
+  const cache = PrecheckCache.getInstance();
+  const cached = await cache.get(group.id);
+  if (cached) return cached;
+
+  const result = await BanManager.botCanBan(client, me, group);
+  await cache.set(group.id, result);
+  return result;
+}
+
 // ==================== 命令处理器 ====================
 class CommandHandlers {
   // 单群基础命令处理
@@ -1528,7 +1611,7 @@ class CommandHandlers {
       const me = await safeGetMe(client);
       const executableGroups: ManagedGroup[] = [];
       for (const group of groups) {
-        const permit = me ? await BanManager.botCanBan(client, me, group) : { ok: false, reason: 'BOT_ME_UNKNOWN' };
+        const permit = me ? await getExecutablePrecheck(client, me, group) : { ok: false, reason: 'BOT_ME_UNKNOWN' };
         if (!permit.ok) {
           console.log(`[sb] 跳过群组 ${group.title}(${group.id}): bot 无法操作 (${permit.reason ?? 'UNKNOWN'})`);
           continue;
@@ -1685,7 +1768,7 @@ class CommandHandlers {
       const me = await safeGetMe(client);
       const executableGroups: ManagedGroup[] = [];
       for (const group of groups) {
-        const permit = me ? await BanManager.botCanBan(client, me, group) : { ok: false, reason: 'BOT_ME_UNKNOWN' };
+        const permit = me ? await getExecutablePrecheck(client, me, group) : { ok: false, reason: 'BOT_ME_UNKNOWN' };
         if (!permit.ok) {
           console.log(`[unsb] 跳过群组 ${group.title}(${group.id}): bot 无法操作 (${permit.reason ?? 'UNKNOWN'})`);
           continue;
